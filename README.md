@@ -10,6 +10,8 @@ wraps, optional rows are hidden and labels are shortened as the terminal gets na
 shorter, and every function is reachable with a single key. It runs just as well in a regular
 terminal emulator on a desktop.
 
+For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.md).
+
 > **Status: pre-release (`v0.1.0-pre1`).** It works end to end, but the feature set is small,
 > the DSP is basic and interfaces may change. See [Known limitations](#known-limitations).
 
@@ -58,7 +60,7 @@ so start the program from a directory you are happy to have them in.
 To check that audio works without a dongle, play a test tone:
 
 ```sh
-cargo run --example audio_test
+cargo run --bin audio_test
 ```
 
 ## Keys
