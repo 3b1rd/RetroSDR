@@ -12,13 +12,8 @@ terminal emulator on a desktop.
 
 For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.md).
 
-<<<<<<< HEAD
 > **Status: pre-release (`v0.1.0-pre2`).** It works end to end, but the feature set is small, the
 > DSP is basic and interfaces may change. See [Known limitations](#known-limitations).
-=======
-> **Status: pre-release (`v0.1.0-pre1`).** It works end to end, but the feature set is small,
-> the DSP is basic and interfaces may change. See [Known limitations](#known-limitations).
->>>>>>> 1dba96f42262cfc73689f4652f8a1223ca3ab1aa
 
 ## Features
 
@@ -93,7 +88,7 @@ script explains the workaround in detail. It leaves the repository's sources unt
 To check that audio works without a dongle, play a test tone:
 
 ```sh
-cargo run --bin audio_test
+cargo run --example audio_test
 ```
 
 ## Keys
