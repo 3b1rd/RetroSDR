@@ -4,13 +4,13 @@
 //! press, reads one block of samples from the radio, feeds the audio output, updates the
 //! spectrum and waterfall, and redraws the screen at the target frame rate.
 //!
-//! Input is modal. While a text prompt (frequency, gain or preset name) is open, the loop only
+//! Input is modal. While a prompt (frequency, gain, ppm or preset name) is open, the loop only
 //! redraws and polls the keyboard, so sampling, audio and recording pause until it closes.
 
 use crate::audio::AudioOutput;
-use crate::core::SampleSource;
+use crate::core::{SampleError, SampleSource};
 use crate::core::config::{
-    AppSettings, Preset, load_presets, load_settings, save_presets, save_settings,
+    AppSettings, Preset, is_reserved_name, load_presets, load_settings, save_presets, save_settings,
 };
 use crate::dsp::{DemodMode, Demodulator, SpectrumAnalyzer};
 use crate::hardware::RtlSdrSource;
@@ -43,8 +43,13 @@ const FFT_SIZE: usize = 2048;
 const WATERFALL_ROWS: usize = 256;
 /// Fallback centre frequency in hertz, used when the saved frequency is zero.
 const INITIAL_FREQUENCY: u32 = 100_000_000;
-/// IQ sample rate requested from the RTL-SDR, in samples per second. Currently fixed.
+/// Default IQ sample rate in samples per second.
 const SAMPLE_RATE: u32 = 1_024_000;
+/// Sample rates offered by the `B` key, in samples per second. All of them are within the
+/// ranges the RTL2832U accepts.
+const SAMPLE_RATES: [u32; 5] = [250_000, 1_024_000, 1_200_000, 2_048_000, 2_400_000];
+/// How long a status message stays visible.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The terminal type used for all drawing.
 type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -66,9 +71,18 @@ pub fn run() -> Result<()> {
         settings.frequency = INITIAL_FREQUENCY;
     }
     settings.target_fps = settings.target_fps.clamp(5, 120);
+    if !SAMPLE_RATES.contains(&settings.sample_rate) {
+        settings.sample_rate = SAMPLE_RATE;
+    }
+    settings.ppm = settings.ppm.clamp(-999, 999);
     settings.volume = settings.volume.clamp(0.0, 1.0);
 
-    let mut source = RtlSdrSource::open(0, settings.frequency, SAMPLE_RATE)?;
+    let mut source = RtlSdrSource::open(0, settings.frequency, settings.sample_rate)?;
+
+    // Apply the saved frequency correction. librtlsdr retunes the device as part of this call.
+    if settings.ppm != 0 {
+        source.set_freq_correction(settings.ppm)?;
+    }
 
     // Re-apply the saved manual gain, or fall back to automatic gain if this tuner does not
     // support that value.
@@ -159,10 +173,16 @@ fn run_ui(
     let mut target_fps = settings.target_fps;
     let mut next_frame = Instant::now();
 
-    // State of the modal prompts (frequency, gain and preset name) and of the scanner.
+    // State of the modal prompts (frequency, gain, ppm and preset name) and of the scanner.
     let mut editing_frequency = false;
     let mut frequency_input = String::new();
+    let mut editing_ppm = false;
+    let mut ppm_input = String::new();
+    // The current status message, the last value seen and when it appeared (see the expiry
+    // logic in the main loop).
     let mut message = String::new();
+    let mut last_message = String::new();
+    let mut message_changed = Instant::now();
     // 0: not setting up a scan, 1: waiting for the start frequency, 2: waiting for the end
     // frequency. The frequency prompt is reused for both.
     let mut scan_setup_stage = 0u8;
@@ -233,6 +253,8 @@ fn run_ui(
                 recorder.is_some(),
                 true,
                 &preset_name_input,
+                source.freq_correction(),
+                false,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -258,17 +280,23 @@ fn run_ui(
 
                                 if name.is_empty() {
                                     message = "Name cannot be empty".into();
+                                } else if is_reserved_name(&name) {
+                                    message = "\"Default\" is a reserved name".into();
                                 } else {
                                     if let Some(index) = preset_name_target {
                                         if let Some(preset) = presets.get_mut(index) {
                                             preset.name = name;
                                         }
                                     } else {
-                                        presets.push(Preset {
+                                        presets.push(capture_preset(
                                             name,
-                                            frequency: source.center_frequency(),
-                                            mode: mode_label(demod_mode).to_string(),
-                                        });
+                                            &source,
+                                            demod_mode,
+                                            fft_size,
+                                            target_fps,
+                                            gain_manual,
+                                            current_gain,
+                                        ));
                                         preset_selected = presets.len() - 1;
                                     }
 
@@ -330,6 +358,8 @@ fn run_ui(
                 recorder.is_some(),
                 editing_preset_name,
                 &preset_name_input,
+                source.freq_correction(),
+                false,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -410,6 +440,8 @@ fn run_ui(
                 recorder.is_some(),
                 editing_preset_name,
                 &preset_name_input,
+                source.freq_correction(),
+                false,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -509,6 +541,93 @@ fn run_ui(
             continue;
         }
 
+        // Prompt: frequency correction in ppm. Accepts digits and a leading minus sign.
+        if editing_ppm {
+            let gain_label = if gain_manual {
+                format!("{:.1} dB", current_gain as f32 / 10.0)
+            } else {
+                "AUTO".to_string()
+            };
+            draw_ui(
+                terminal,
+                &spectrum,
+                &waterfall,
+                source.center_frequency(),
+                source.sample_rate(),
+                fft_size,
+                false,
+                &ppm_input,
+                &message,
+                &gain_label,
+                false,
+                "",
+                demod_mode,
+                &mut fps_counter,
+                target_fps,
+                &mut next_frame,
+                &presets,
+                preset_selected,
+                show_presets,
+                recorder.is_some(),
+                editing_preset_name,
+                &preset_name_input,
+                source.freq_correction(),
+                true,
+            )?;
+
+            if event::poll(Duration::from_millis(50))? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Esc => {
+                                editing_ppm = false;
+                                ppm_input.clear();
+                                message.clear();
+                            }
+                            KeyCode::Backspace => {
+                                ppm_input.pop();
+                            }
+                            KeyCode::Char('-') if ppm_input.is_empty() => {
+                                ppm_input.push('-');
+                            }
+                            KeyCode::Char(c) if c.is_ascii_digit() && ppm_input.len() < 4 => {
+                                ppm_input.push(c);
+                            }
+                            KeyCode::Enter => match ppm_input.parse::<i32>() {
+                                Ok(value) if (-999..=999).contains(&value) => {
+                                    match source.set_freq_correction(value) {
+                                        Ok(()) => {
+                                            editing_ppm = false;
+                                            ppm_input.clear();
+                                            message.clear();
+                                        }
+                                        Err(error) => message = error.to_string(),
+                                    }
+                                }
+                                _ => message = "ENTER PPM FROM -999 TO 999".into(),
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            continue;
+        }
+
+        // Show a message for a few seconds and then clear it. Messages are left alone while a
+        // scan runs, because the scanner keeps replacing its progress message.
+        if message != last_message {
+            last_message = message.clone();
+            message_changed = Instant::now();
+        } else if !message.is_empty()
+            && scanner.is_none()
+            && message_changed.elapsed() > MESSAGE_TIMEOUT
+        {
+            message.clear();
+            last_message.clear();
+        }
+
         // Normal mode: poll the keyboard only briefly so that sampling is not held up.
         if event::poll(Duration::from_millis(1))? {
             if let Event::Key(key) = event::read()? {
@@ -528,12 +647,15 @@ fn run_ui(
                             }
                         }
                         KeyCode::Char('s') | KeyCode::Char('S') if show_presets => {
-                            let preset = Preset {
-                                name: format!("Preset {}", presets.len() + 1),
-                                frequency: source.center_frequency(),
-                                mode: mode_label(demod_mode).to_string(),
-                            };
-                            presets.push(preset);
+                            presets.push(capture_preset(
+                                next_preset_name(&presets),
+                                &source,
+                                demod_mode,
+                                fft_size,
+                                target_fps,
+                                gain_manual,
+                                current_gain,
+                            ));
                             preset_selected = presets.len() - 1;
 
                             match save_presets(&presets) {
@@ -549,14 +671,20 @@ fn run_ui(
                         }
                         KeyCode::Char('e') | KeyCode::Char('E') if show_presets => {
                             if let Some(preset) = presets.get(preset_selected) {
-                                preset_name_input = preset.name.clone();
-                                preset_name_target = Some(preset_selected);
-                                editing_preset_name = true;
-                                message.clear();
+                                if preset.builtin {
+                                    message = "Default cannot be renamed".into();
+                                } else {
+                                    preset_name_input = preset.name.clone();
+                                    preset_name_target = Some(preset_selected);
+                                    editing_preset_name = true;
+                                    message.clear();
+                                }
                             }
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') if show_presets => {
-                            if preset_selected < presets.len() {
+                            if presets.get(preset_selected).is_some_and(|preset| preset.builtin) {
+                                message = "Default cannot be deleted".into();
+                            } else if preset_selected < presets.len() {
                                 presets.remove(preset_selected);
 
                                 if presets.is_empty() {
@@ -573,20 +701,65 @@ fn run_ui(
                         }
                         KeyCode::Enter if show_presets => {
                             if let Some(preset) = presets.get(preset_selected).cloned() {
-                                if let Some(mode) = parse_mode(&preset.mode) {
-                                    match source.set_center_frequency(preset.frequency) {
-                                        Ok(()) => {
-                                            demod_mode = mode;
-                                            demodulator.set_mode(mode);
-                                            spectrum.fill(-100.0);
-                                            waterfall.clear();
-                                            show_presets = false;
-                                            message.clear();
-                                        }
-                                        Err(error) => message = error.to_string(),
+                                gain_values = source.supported_gains()?;
+                                let previous_rate = source.sample_rate();
+
+                                match resolve_preset(&preset, &gain_values) {
+                                    Err(error) => message = error,
+                                    Ok(plan)
+                                        if recorder.is_some()
+                                            && plan.sample_rate != previous_rate =>
+                                    {
+                                        message = "Stop recording first".into();
                                     }
-                                } else {
-                                    message = format!("Unknown mode: {}", preset.mode);
+                                    Ok(plan) => match tune_radio(&mut source, &preset, &plan) {
+                                        Err(error) => message = error.to_string(),
+                                        Ok(()) => {
+                                            // A running scan would retune the radio again on its
+                                            // next step, undoing the preset.
+                                            scanner = None;
+                                            scan_discard_block = false;
+
+                                            demod_mode = plan.mode;
+                                            demodulator =
+                                                Demodulator::new(plan.mode, source.sample_rate());
+                                            audio_filter = 0.0;
+                                            resample_phase = 0;
+                                            if plan.sample_rate != previous_rate {
+                                                // librtlsdr may print to stderr on a rate change.
+                                                terminal.clear()?;
+                                            }
+
+                                            gain_manual = plan.gain_manual;
+                                            if plan.gain_manual {
+                                                current_gain = plan.gain;
+                                                if let Some(index) = gain_values
+                                                    .iter()
+                                                    .position(|gain| *gain == plan.gain)
+                                                {
+                                                    gain_index = index;
+                                                }
+                                            }
+
+                                            target_fps = plan.target_fps;
+                                            next_frame = Instant::now();
+
+                                            if plan.fft_size != fft_size {
+                                                fft_size = plan.fft_size;
+                                                analyzer = SpectrumAnalyzer::new(fft_size)?;
+                                                samples = vec![Complex32::new(0.0, 0.0); fft_size];
+                                            }
+                                            spectrum = vec![-100.0; fft_size];
+                                            waterfall.clear();
+
+                                            show_presets = false;
+                                            message = if plan.gain_unsupported {
+                                                "Gain not supported, using AUTO".into()
+                                            } else {
+                                                String::new()
+                                            };
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -618,14 +791,17 @@ fn run_ui(
                             }
                             show_presets = true;
                         }
-                        // S: save the current frequency and mode as a new preset.
+                        // S: save the complete current setup as a new preset.
                         KeyCode::Char('s') | KeyCode::Char('S') if !show_presets => {
-                            let preset = Preset {
-                                name: format!("Preset {}", presets.len() + 1),
-                                frequency: source.center_frequency(),
-                                mode: mode_label(demod_mode).to_string(),
-                            };
-                            presets.push(preset);
+                            presets.push(capture_preset(
+                                next_preset_name(&presets),
+                                &source,
+                                demod_mode,
+                                fft_size,
+                                target_fps,
+                                gain_manual,
+                                current_gain,
+                            ));
                             match save_presets(&presets) {
                                 Ok(()) => message = "Preset saved".into(),
                                 Err(error) => message = error.to_string(),
@@ -682,6 +858,40 @@ fn run_ui(
                             target_fps = target_fps.saturating_sub(5).max(5);
                             next_frame = Instant::now();
                         }
+                        // C: enter the frequency correction in ppm.
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            editing_ppm = true;
+                            ppm_input.clear();
+                            message.clear();
+                            continue;
+                        }
+                        // B: cycle through the supported sample rates.
+                        KeyCode::Char('b') | KeyCode::Char('B') => {
+                            if recorder.is_some() {
+                                // A recording has no header, so its sample rate must not change.
+                                message = "Stop recording first".into();
+                            } else {
+                                let next = next_sample_rate(source.sample_rate());
+
+                                match source.set_sample_rate(next) {
+                                    Ok(()) => {
+                                        demodulator = Demodulator::new(demod_mode, next);
+                                        audio_filter = 0.0;
+                                        resample_phase = 0;
+                                        spectrum.fill(-100.0);
+                                        waterfall.clear();
+                                        if scanner.is_some() {
+                                            scan_discard_block = true;
+                                        }
+                                        // librtlsdr may print the exact rate to stderr, which
+                                        // would be left on screen. Repaint everything.
+                                        terminal.clear()?;
+                                        message = format!("Rate {}", format_sample_rate(next));
+                                    }
+                                    Err(error) => message = error.to_string(),
+                                }
+                            }
+                        }
                         // X: cycle through the supported FFT sizes.
                         KeyCode::Char('x') | KeyCode::Char('X') => {
                             fft_size = match fft_size {
@@ -725,13 +935,46 @@ fn run_ui(
             continue;
         }
 
-        // Scan mode: one frequency is measured per display frame.
-        if scanner.is_some() {
-            if scan_discard_block {
-                scan_discard_block = false;
-                continue;
-            }
+        let scanning = scanner.is_some();
 
+        // After a retune the next block may still hold samples from the previous frequency.
+        if scanning && scan_discard_block {
+            scan_discard_block = false;
+            continue;
+        }
+
+        // Record the raw samples as received, before any demodulation. Recording is skipped
+        // during a scan, because the frequency keeps changing.
+        if !scanning {
+            if let Some(active) = recorder.as_mut() {
+                active.write_samples(&samples[..count])?;
+            }
+        }
+
+        // Demodulate, low-pass filter, then resample for the audio device. This also runs
+        // during a scan, so each frequency is heard in the selected mode while the scanner
+        // dwells on it.
+        let demodulated = demodulator.process(&samples[..count]);
+        let input_rate = source.sample_rate() as u64;
+        let output_rate = audio.sample_rate() as u64;
+
+        for value in demodulated {
+            // Simple anti-alias low-pass filter for the first audio version.
+            audio_filter += 0.03 * (value - audio_filter);
+            // Nearest-sample resampling: emit one output sample each time the accumulated phase
+            // reaches the input rate.
+            resample_phase += output_rate;
+            if resample_phase >= input_rate {
+                resample_phase -= input_rate;
+                audio_samples.push(audio_filter * 2.0);
+            }
+        }
+
+        audio.send_samples(&audio_samples);
+        audio_samples.clear();
+
+        // Scan mode: one frequency is measured per display frame.
+        if scanning {
             // Keep the scan synchronized with the UI frame rate.
             if Instant::now() < next_frame {
                 continue;
@@ -797,6 +1040,8 @@ fn run_ui(
                 recorder.is_some(),
                 editing_preset_name,
                 &preset_name_input,
+                source.freq_correction(),
+                false,
             )?;
 
             let next_frequency = if let Some(active) = scanner.as_mut() {
@@ -809,6 +1054,9 @@ fn run_ui(
                 match source.set_center_frequency(frequency) {
                     Ok(()) => {
                         scan_discard_block = true;
+                        // Start the new frequency from a clean state, so the last sample of the
+                        // previous one does not produce a click.
+                        demodulator.reset();
                         message = format!("SCAN {:.2} MHz", frequency as f64 / 1_000_000.0);
                     }
                     Err(error) => {
@@ -827,31 +1075,6 @@ fn run_ui(
 
             continue;
         }
-
-        // Record the raw samples as received, before any demodulation.
-        if let Some(active) = recorder.as_mut() {
-            active.write_samples(&samples[..count])?;
-        }
-
-        // Demodulate, low-pass filter, then resample for the audio device.
-        let demodulated = demodulator.process(&samples[..count]);
-        let input_rate = source.sample_rate() as u64;
-        let output_rate = audio.sample_rate() as u64;
-
-        for value in demodulated {
-            // Simple anti-alias low-pass filter for the first audio version.
-            audio_filter += 0.03 * (value - audio_filter);
-            // Nearest-sample resampling: emit one output sample each time the accumulated phase
-            // reaches the input rate.
-            resample_phase += output_rate;
-            if resample_phase >= input_rate {
-                resample_phase -= input_rate;
-                audio_samples.push(audio_filter * 2.0);
-            }
-        }
-
-        audio.send_samples(&audio_samples);
-        audio_samples.clear();
 
         // Update the spectrum and waterfall only from complete blocks.
         if count == fft_size {
@@ -891,6 +1114,8 @@ fn run_ui(
             recorder.is_some(),
             editing_preset_name,
             &preset_name_input,
+            source.freq_correction(),
+            false,
         )?;
     }
 
@@ -927,6 +1152,8 @@ fn sync_settings(
         || settings.mode != mode_label(mode)
         || settings.fft_size != fft_size
         || settings.target_fps != target_fps
+        || settings.sample_rate != source.sample_rate()
+        || settings.ppm != source.freq_correction()
         || settings.gain_manual != gain_manual
         || (gain_manual && settings.gain != gain);
 
@@ -935,6 +1162,8 @@ fn sync_settings(
         settings.mode = mode_label(mode).to_string();
         settings.fft_size = fft_size;
         settings.target_fps = target_fps;
+        settings.sample_rate = source.sample_rate();
+        settings.ppm = source.freq_correction();
         settings.gain_manual = gain_manual;
         if gain_manual {
             settings.gain = gain;
@@ -943,6 +1172,125 @@ fn sync_settings(
     }
 
     Ok(())
+}
+
+/// Captures the complete current receiver setup as a preset called `name`.
+fn capture_preset(
+    name: String,
+    source: &RtlSdrSource,
+    mode: DemodMode,
+    fft_size: usize,
+    target_fps: u32,
+    gain_manual: bool,
+    gain: i32,
+) -> Preset {
+    Preset {
+        name,
+        frequency: source.center_frequency(),
+        mode: mode_label(mode).to_string(),
+        fft_size,
+        target_fps,
+        sample_rate: source.sample_rate(),
+        gain_manual,
+        gain,
+        builtin: false,
+    }
+}
+
+/// Returns the lowest `Preset N` name that no existing preset uses.
+fn next_preset_name(presets: &[Preset]) -> String {
+    (1u32..)
+        .map(|number| format!("Preset {number}"))
+        .find(|name| !presets.iter().any(|preset| preset.name == *name))
+        .unwrap_or_default()
+}
+
+/// A preset reduced to values that are safe to apply to the running receiver.
+struct ResolvedPreset {
+    mode: DemodMode,
+    fft_size: usize,
+    target_fps: u32,
+    sample_rate: u32,
+    gain_manual: bool,
+    gain: i32,
+    /// The preset asked for a manual gain that this tuner does not offer, so automatic gain is
+    /// used instead.
+    gain_unsupported: bool,
+}
+
+/// Validates `preset` against what this build and tuner support.
+///
+/// Unknown modes and a zero frequency are rejected. An unsupported FFT size or sample rate is
+/// replaced by the default, the frame rate is clamped to 5..=120 and an unsupported manual gain
+/// falls back to automatic gain, so a hand-edited preset cannot put the application into an
+/// invalid state.
+fn resolve_preset(preset: &Preset, supported_gains: &[i32]) -> Result<ResolvedPreset, String> {
+    let mode = parse_mode(&preset.mode).ok_or_else(|| format!("Unknown mode: {}", preset.mode))?;
+
+    if preset.frequency == 0 {
+        return Err("Preset has no frequency".into());
+    }
+
+    let fft_size = if matches!(preset.fft_size, 2048 | 4096 | 8192 | 16384) {
+        preset.fft_size
+    } else {
+        FFT_SIZE
+    };
+    let sample_rate = if SAMPLE_RATES.contains(&preset.sample_rate) {
+        preset.sample_rate
+    } else {
+        SAMPLE_RATE
+    };
+    let gain_unsupported = preset.gain_manual && !supported_gains.contains(&preset.gain);
+
+    Ok(ResolvedPreset {
+        mode,
+        fft_size,
+        target_fps: preset.target_fps.clamp(5, 120),
+        sample_rate,
+        gain_manual: preset.gain_manual && !gain_unsupported,
+        gain: preset.gain,
+        gain_unsupported,
+    })
+}
+
+/// Applies the preset's sample rate, frequency and gain setting to the radio.
+fn tune_radio(
+    source: &mut RtlSdrSource,
+    preset: &Preset,
+    resolved: &ResolvedPreset,
+) -> Result<(), SampleError> {
+    if resolved.sample_rate != source.sample_rate() {
+        source.set_sample_rate(resolved.sample_rate)?;
+    }
+
+    source.set_center_frequency(preset.frequency)?;
+
+    if resolved.gain_manual {
+        source.set_manual_gain(resolved.gain)
+    } else {
+        source.set_auto_gain()
+    }
+}
+
+/// Returns the sample rate that follows `current` in [`SAMPLE_RATES`], wrapping around. A rate
+/// that is not in the list is followed by the first one.
+fn next_sample_rate(current: u32) -> u32 {
+    SAMPLE_RATES
+        .iter()
+        .position(|rate| *rate == current)
+        .map(|index| SAMPLE_RATES[(index + 1) % SAMPLE_RATES.len()])
+        .unwrap_or(SAMPLE_RATES[0])
+}
+
+/// Formats a sample rate compactly, for example `250k` or `1.024M`.
+fn format_sample_rate(rate: u32) -> String {
+    if rate >= 1_000_000 {
+        let text = format!("{:.3}", rate as f64 / 1_000_000.0);
+        format!("{}M", text.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        format!("{}k", rate / 1000)
+    }
 }
 
 /// Short label for a mode, as shown on screen and stored in `settings.toml` and
@@ -1005,6 +1353,8 @@ fn draw_ui(
     recording: bool,
     editing_preset_name: bool,
     preset_name_input: &str,
+    ppm: i32,
+    ppm_editing: bool,
 ) -> Result<()> {
     let now = Instant::now();
     // Frame limiter.
@@ -1013,7 +1363,7 @@ fn draw_ui(
     }
 
     *next_frame = now + Duration::from_secs_f64(1.0 / target_fps as f64);
-    let fps = fps_counter.tick();
+    fps_counter.tick();
     // Map -100..0 dBFS onto the 0..100 range expected by the sparkline.
     let levels: Vec<u64> = spectrum
         .iter()
@@ -1027,12 +1377,12 @@ fn draw_ui(
         let width = frame.area().width;
         let height = frame.area().height;
 
-        let editing_mode = editing || gain_editing;
+        let editing_mode = editing || gain_editing || ppm_editing;
         let scan_setup = editing && message.starts_with("SCAN ");
         // The status area grows to make room for prompts and on narrow terminals.
         let status_height = if scan_setup {
             3
-        } else if editing_mode || width < 56 {
+        } else if editing_mode || width < 64 {
             2
         } else {
             1
@@ -1041,7 +1391,7 @@ fn draw_ui(
         let axis_height = if height >= 12 { 1 } else { 0 };
 
         // Key hints for the current input mode.
-        let footer_items: Vec<&str> = if editing {
+        let footer_items: Vec<&str> = if editing || ppm_editing {
             vec!["ENTER:SET", "ESC:CANCEL"]
         } else if gain_editing {
             vec!["LEFT/RIGHT:GAIN", "ENTER:SET", "A:AUTO", "ESC:CANCEL"]
@@ -1065,6 +1415,8 @@ fn draw_ui(
                 "P:PRESETS",
                 "S:SAVE",
                 "R:REC",
+                "C:PPM",
+                "B:RATE",
                 "Q:QUIT",
             ]
         };
@@ -1171,6 +1523,18 @@ fn draw_ui(
                     Style::default().fg(Color::DarkGray),
                 ));
             }
+        } else if ppm_editing {
+            second_line.push(Span::styled("PPM>", Style::default().fg(Color::Yellow)));
+            second_line.push(Span::styled(
+                format!("{input}_"),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            second_line.push(Span::styled(
+                " ENTER=SET ESC",
+                Style::default().fg(Color::DarkGray),
+            ));
         } else if gain_editing {
             second_line.push(Span::styled("G>", Style::default().fg(Color::Yellow)));
             second_line.push(Span::styled(
@@ -1189,6 +1553,8 @@ fn draw_ui(
                 format!("M:{}", mode_text),
                 format!("FPS:{}", target_fps),
                 format!("FFT:{}", fft_size),
+                format!("SR:{}", format_sample_rate(sample_rate)),
+                format!("PPM:{}", ppm),
             ];
 
             let mut first_width = 5 + compact_frequency(frequency).chars().count();
@@ -1246,8 +1612,16 @@ fn draw_ui(
 
         frame.render_widget(Paragraph::new(status_lines), areas[0]);
 
+        // Status messages are shown in the title of the spectrum box. While a prompt is open they
+        // appear in the status area instead.
+        let spectrum_title = if message.is_empty() || editing_mode {
+            " SPEC ".to_string()
+        } else {
+            format!(" {message} ")
+        };
+
         let spectrum_widget = Sparkline::default()
-            .block(Block::default().borders(Borders::ALL).title(" SPEC "))
+            .block(Block::default().borders(Borders::ALL).title(spectrum_title))
             .data(&levels)
             .max(100)
             .style(Style::default().fg(Color::Green));
@@ -1429,4 +1803,132 @@ fn make_waterfall_line(spectrum: &[f32], width: usize) -> String {
             LEVELS[level] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAINS: [i32; 3] = [0, 100, 496];
+
+    #[test]
+    fn default_preset_restores_factory_settings() {
+        let resolved = resolve_preset(&Preset::builtin_default(), &GAINS).unwrap();
+
+        assert_eq!(resolved.mode, DemodMode::Am);
+        assert_eq!(resolved.fft_size, 2048);
+        assert_eq!(resolved.target_fps, 30);
+        assert_eq!(resolved.sample_rate, 1_024_000);
+        assert!(!resolved.gain_manual);
+        assert!(!resolved.gain_unsupported);
+    }
+
+    #[test]
+    fn unsupported_sample_rate_falls_back_to_default() {
+        let preset = Preset {
+            sample_rate: 123_456,
+            ..Preset::builtin_default()
+        };
+        let resolved = resolve_preset(&preset, &GAINS).unwrap();
+
+        assert_eq!(resolved.sample_rate, SAMPLE_RATE);
+
+        let fast = Preset {
+            sample_rate: 2_400_000,
+            ..Preset::builtin_default()
+        };
+        assert_eq!(resolve_preset(&fast, &GAINS).unwrap().sample_rate, 2_400_000);
+    }
+
+    #[test]
+    fn default_sample_rate_is_offered_by_the_rate_key() {
+        assert!(SAMPLE_RATES.contains(&SAMPLE_RATE));
+    }
+
+    #[test]
+    fn sample_rates_cycle_and_wrap() {
+        assert_eq!(next_sample_rate(250_000), 1_024_000);
+        assert_eq!(next_sample_rate(2_400_000), 250_000);
+        // An unknown rate restarts the cycle.
+        assert_eq!(next_sample_rate(999), SAMPLE_RATES[0]);
+    }
+
+    #[test]
+    fn sample_rates_are_formatted_compactly() {
+        assert_eq!(format_sample_rate(250_000), "250k");
+        assert_eq!(format_sample_rate(1_024_000), "1.024M");
+        assert_eq!(format_sample_rate(1_200_000), "1.2M");
+        assert_eq!(format_sample_rate(2_000_000), "2M");
+    }
+
+    #[test]
+    fn supported_manual_gain_is_kept() {
+        let preset = Preset {
+            gain_manual: true,
+            gain: 496,
+            ..Preset::builtin_default()
+        };
+        let resolved = resolve_preset(&preset, &GAINS).unwrap();
+
+        assert!(resolved.gain_manual);
+        assert_eq!(resolved.gain, 496);
+        assert!(!resolved.gain_unsupported);
+    }
+
+    #[test]
+    fn unsupported_manual_gain_falls_back_to_auto() {
+        let preset = Preset {
+            gain_manual: true,
+            gain: 123,
+            ..Preset::builtin_default()
+        };
+        let resolved = resolve_preset(&preset, &GAINS).unwrap();
+
+        assert!(!resolved.gain_manual);
+        assert!(resolved.gain_unsupported);
+    }
+
+    #[test]
+    fn invalid_values_are_sanitised() {
+        let preset = Preset {
+            fft_size: 1000,
+            target_fps: 500,
+            ..Preset::builtin_default()
+        };
+        let resolved = resolve_preset(&preset, &GAINS).unwrap();
+
+        assert_eq!(resolved.fft_size, FFT_SIZE);
+        assert_eq!(resolved.target_fps, 120);
+    }
+
+    #[test]
+    fn unknown_mode_and_zero_frequency_are_rejected() {
+        let bad_mode = Preset {
+            mode: "XYZ".into(),
+            ..Preset::builtin_default()
+        };
+        let no_frequency = Preset {
+            frequency: 0,
+            ..Preset::builtin_default()
+        };
+
+        assert!(resolve_preset(&bad_mode, &GAINS).is_err());
+        assert!(resolve_preset(&no_frequency, &GAINS).is_err());
+    }
+
+    #[test]
+    fn next_preset_name_reuses_the_first_free_number() {
+        let named = |name: &str| Preset {
+            name: name.into(),
+            builtin: false,
+            ..Preset::builtin_default()
+        };
+        let presets = vec![
+            Preset::builtin_default(),
+            named("Preset 1"),
+            named("Preset 3"),
+        ];
+
+        assert_eq!(next_preset_name(&presets), "Preset 2");
+    }
 }

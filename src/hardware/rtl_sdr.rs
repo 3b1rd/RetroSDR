@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn rtlsdr_close(dev: *mut RtlSdrDev) -> c_int;
     fn rtlsdr_set_center_freq(dev: *mut RtlSdrDev, freq: u32) -> c_int;
     fn rtlsdr_set_sample_rate(dev: *mut RtlSdrDev, rate: u32) -> c_int;
+    fn rtlsdr_set_freq_correction(dev: *mut RtlSdrDev, ppm: c_int) -> c_int;
     fn rtlsdr_set_tuner_gain_mode(dev: *mut RtlSdrDev, manual: c_int) -> c_int;
     fn rtlsdr_get_tuner_gains(dev: *mut RtlSdrDev, gains: *mut c_int) -> c_int;
     fn rtlsdr_set_tuner_gain(dev: *mut RtlSdrDev, gain: c_int) -> c_int;
@@ -44,6 +45,8 @@ pub struct RtlSdrSource {
     device: *mut RtlSdrDev,
     sample_rate: u32,
     center_frequency: u32,
+    // Frequency correction in parts per million, as last applied.
+    ppm: i32,
 }
 
 impl RtlSdrSource {
@@ -108,12 +111,77 @@ impl RtlSdrSource {
             device,
             sample_rate,
             center_frequency,
+            ppm: 0,
         })
     }
 
     /// Returns the frequency the device was last tuned to, in hertz.
     pub fn center_frequency(&self) -> u32 {
         self.center_frequency
+    }
+
+    /// Returns the frequency correction last applied, in parts per million.
+    pub fn freq_correction(&self) -> i32 {
+        self.ppm
+    }
+
+    /// Applies a frequency correction of `ppm` parts per million.
+    ///
+    /// The sign follows the librtlsdr convention, the same as the `-p` option of the `rtl_*`
+    /// command-line tools. librtlsdr retunes the device as part of this call, and the sample
+    /// buffer is flushed afterwards.
+    pub fn set_freq_correction(&mut self, ppm: i32) -> Result<(), SampleError> {
+        // SAFETY: `self.device` is an open handle.
+        let result = unsafe { rtlsdr_set_freq_correction(self.device, ppm) };
+
+        // librtlsdr returns -2 when the value is already set, which is not an error.
+        if result != 0 && result != -2 {
+            return Err(SampleError::Other(format!(
+                "Could not set frequency correction: error {result}"
+            )));
+        }
+
+        self.ppm = ppm;
+
+        // SAFETY: `self.device` is an open handle. Flushing stale samples is best-effort, so the
+        // return code is ignored.
+        unsafe {
+            rtlsdr_reset_buffer(self.device);
+        }
+
+        Ok(())
+    }
+
+    /// Changes the sample rate to `sample_rate` samples per second.
+    ///
+    /// The RTL2832U accepts 225,001 to 300,000 and 900,001 to 3,200,000 samples per second. The
+    /// sample buffer is flushed afterwards. Note that librtlsdr may print the exact rate it
+    /// selected to stderr.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), SampleError> {
+        if sample_rate == 0 {
+            return Err(SampleError::Other(
+                "Sample rate must be greater than zero".into(),
+            ));
+        }
+
+        // SAFETY: `self.device` is an open handle.
+        let result = unsafe { rtlsdr_set_sample_rate(self.device, sample_rate) };
+
+        if result != 0 {
+            return Err(SampleError::Other(format!(
+                "Could not set sample rate: error {result}"
+            )));
+        }
+
+        self.sample_rate = sample_rate;
+
+        // SAFETY: `self.device` is an open handle. Flushing stale samples is best-effort, so the
+        // return code is ignored.
+        unsafe {
+            rtlsdr_reset_buffer(self.device);
+        }
+
+        Ok(())
     }
 
     /// Returns the gain values supported by the tuner, in tenths of a decibel.
