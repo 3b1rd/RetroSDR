@@ -5,6 +5,54 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.1.0-pre3] - 2026-12-07
+
+### Added
+
+- Playback of recorded IQ files (`L`). A list of the `.iq` and `.cu8` files in the current
+  directory opens, and the selected file is played at real-time speed through the same spectrum,
+  waterfall, demodulator and audio path as the live radio. The mode, FFT size and frame rate can
+  be changed during playback. The status line shows the position
+- Recordings made with `R` now carry the centre frequency and sample rate in their file name
+  (`recording-<time>-<frequency>Hz-<rate>sps.iq`), which playback uses. Older files are played at
+  1.024 MS/s
+- Volume control with `Up` and `Down`, in steps of 5 %, saved in the settings. The volume is
+  shown in the status line
+- A simple squelch (`N`). It measures the level of the channel around the tuned frequency, mutes
+  the audio below an adjustable threshold (`Left` and `Right`) and holds the gate open briefly
+  so pauses in speech do not chop the audio. The threshold is set automatically when the
+  squelch is switched on. It also works during scans and playback, and the status line shows the
+  threshold and the current level
+- Hiding of the interface with `Space`. The status line, the frequency axis and the key hints are
+  hidden, and the spectrum and the waterfall grow into the freed rows. `Space` brings them back.
+  Prompts and menus always show the full layout while they are open
+- The list of recordings can now rename (`E`) and delete (`D`) files, like the preset menu. A
+  rename keeps the frequency, sample rate and extension in the file name, so playback still works.
+  Deleting asks for a second press of `D` on the same entry. The list shows the name of each
+  recording
+
+### Changed
+
+- The key hints at the bottom now list `X:FFT`, which was missing
+- The preset menu no longer has `N` (new named preset). `S` saves a new preset and `E` renames it
+- The status area now wraps onto up to five lines (fewer on short terminals) instead of two, so
+  more items fit on narrow terminals. The key hints at the bottom wrap onto up to three rows
+- `settings.toml` is written at most once per second, and when the program exits. Before, it was
+  rewritten on every change, which meant on every step of a scan, and every step of a held key
+  now that the volume is saved too
+
+### Fixed
+
+- The status line could cut off the last character of an item. Its first line was counted two
+  characters too short, the second line forgot the space before an item when it already held
+  something, and the REC indicator was not counted on wider terminals. Placement of items now
+  uses one function with exact limits, covered by tests
+- The main loop waited up to 1 ms for a key press on every pass, which capped the sample
+  throughput at roughly 2 MS/s. It now only checks for a waiting key, because the read already
+  paces the loop
+
 ## [0.1.0-pre2] - 2026-12-06
 
 ### Added
@@ -55,5 +103,7 @@ First public pre-release.
 - Raw IQ recording, and an `IqFileSource` for reading recordings from library code
 - `audio_test` example for checking audio output
 
+[Unreleased]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre3...HEAD
+[0.1.0-pre3]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre2...v0.1.0-pre3
 [0.1.0-pre2]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre1...v0.1.0-pre2
 [0.1.0-pre1]: https://github.com/NixPokeFun/RetroSDR/releases/tag/v0.1.0-pre1

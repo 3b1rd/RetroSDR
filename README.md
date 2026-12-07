@@ -12,7 +12,7 @@ terminal emulator on a desktop.
 
 For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.md).
 
-> **Status: pre-release (`v0.1.0-pre2`).** It works end to end, but the feature set is small, the
+> **Status: pre-release (`v0.1.0-pre3`).** It works end to end, but the feature set is small, the
 > DSP is basic and interfaces may change. See [Known limitations](#known-limitations).
 
 ## Features
@@ -23,12 +23,14 @@ For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.
 - Demodulation modes: AM, NFM, WFM, CW, USB, LSB, DSB and RAW (I component)
 - Audio output through the default sound device
 - Manual or automatic tuner gain
+- Volume control and a simple squelch
 - Direct frequency entry in hertz
 - Presets that capture the whole setup (frequency, mode, gain, FFT size and frame rate), plus a
   built-in `Default` preset that restores the factory settings
 - Band scanner that steps through a range and counts signals above a threshold, with audio in
   the selected mode while it scans
-- Raw IQ recording to disk
+- Raw IQ recording to disk, and playback of recordings through the same demodulator and audio
+  path
 - Settings are restored on the next start
 
 ## Requirements
@@ -99,17 +101,21 @@ cargo run --example audio_test
 | `G` | Choose the tuner gain: `Left`/`Right` to select, `Enter` to apply, `A` for automatic gain |
 | `M` | Cycle the mode: AM, NFM, WFM, CW, USB, LSB, DSB, RAW |
 | `X` | Cycle the FFT size |
+| `Space` | Hide or show the status line, frequency axis and key hints; the spectrum and waterfall grow into the freed rows |
 | `B` | Cycle the sample rate: 250k, 1.024M, 1.2M, 2.048M, 2.4M (not while recording) |
 | `C` | Enter the frequency correction in ppm, from -999 to 999 |
 | `+` / `-` | Raise or lower the target frame rate by 5 FPS (5 to 120) |
+| `Up` / `Down` | Raise or lower the volume by 5 % |
+| `N` | Switch the squelch on or off; `Left` / `Right` change its threshold by 1 dB |
 | `V` | Start a scan (asks for a start and an end frequency in hertz), audio keeps playing in the current mode; press again to stop |
 | `R` | Start or stop recording raw IQ |
+| `L` | Open the list of recordings to play back; press again during playback to stop |
 | `S` | Save the whole current setup as a new preset |
 | `P` | Open the preset menu |
 | `Q` / `Esc` | Quit |
 
-In the preset menu: `Up`/`Down` select, `Enter` loads, `N` creates a named preset, `S` saves the
-current setup under a default name, `E` renames, `D` deletes and `Esc` closes the menu.
+In the preset menu: `Up`/`Down` select, `Enter` loads, `S` saves the current setup under a default
+name, `E` renames, `D` deletes and `Esc` closes the menu.
 
 A preset stores the frequency, mode, gain (manual value or automatic), FFT size, target frame
 rate and sample rate. Loading one applies all of them, and also stops a running scan. The volume
@@ -121,8 +127,30 @@ automatic gain, 2048-point FFT, 30 FPS, 1.024 MS/s), so you can load it to recov
 work out. It cannot be renamed or deleted, it is not written to `presets.toml`, and the name
 `Default` cannot be used for your own presets.
 
-While the frequency, gain or preset-name prompt is open, sampling is paused, so audio stops until
-the prompt closes.
+While a prompt (frequency, gain, ppm or preset name) is open, sampling is paused, so audio stops
+until the prompt closes.
+
+The status area at the top wraps onto as many lines as the items need (up to five, fewer on short
+terminals), and the key hints at the bottom wrap onto up to three rows.
+
+Press `Space` to hide the status line, the frequency axis and the key hints, so the spectrum and the
+waterfall use the whole screen. Press it again to bring them back. Status messages still appear in
+the title of the spectrum box, and prompts and menus show the full layout while they are open.
+
+### Squelch
+
+The squelch mutes the audio while the channel is quiet. It looks at the level of the spectrum
+around the tuned frequency: the width of that channel depends on the mode (WFM ±100 kHz, NFM
+±8 kHz, AM and RAW ±6 kHz, USB, LSB and DSB ±3 kHz, CW ±1 kHz). The few bins right at the centre
+are ignored, because RTL-SDR dongles show a constant spike there. The level is the average over
+the channel, so one strong neighbour or a narrow spur does not open it.
+
+Tune to an empty channel and press `N`: the threshold is set 6 dB above the level at that moment,
+and the audio goes quiet. Adjust it with `Left` and `Right`. While the squelch is on, the status
+line shows `SQL:` (the threshold) and `SIG:` (the current level, in dBFS), and the level turns
+green when the squelch is open. After the level drops, the squelch stays open for 0.3 seconds, so
+pauses in speech do not chop the audio. It also works during a scan, so you only hear the
+frequencies that have a signal, and during playback.
 
 Status messages such as "Preset saved" or "SCAN DONE: 3 hits" appear in the title of the spectrum
 box for five seconds.
@@ -147,10 +175,12 @@ ppm = 0                 # frequency correction, -999 to 999
 gain_manual = false     # false = automatic gain
 gain = 0                # manual gain in tenths of a dB (496 = 49.6 dB)
 volume = 0.15           # 0.0 to 1.0
+squelch = false         # squelch on or off
+squelch_level = -65.0   # squelch threshold in dBFS, -110 to 0
 ```
 
-There is no key for the volume yet, so set it here. Invalid values are replaced with safe ones
-at startup.
+Invalid values are replaced with safe ones at startup. Changes are written to the file at most
+once per second, and again when the program exits.
 
 **PPM correction.** The crystal in an RTL-SDR dongle is typically off by some parts per million,
 which shifts every frequency by that fraction (at 100 MHz, 1 ppm is 100 Hz). Tune to a signal with
@@ -177,11 +207,38 @@ load. The missing fields take the default values (2048-point FFT, 30 FPS, 1.024 
 
 ## Recordings
 
-`R` writes `recording-<unix time>.iq` to the current directory. The file contains interleaved
-unsigned 8-bit I/Q pairs at the current sample rate (1,024,000 samples per second by default),
-the same raw format as the `rtl_sdr` command-line tool. There is no header, so note the centre
-frequency and the sample rate yourself. Recordings grow
-quickly, at about 2 MB per second.
+`R` writes `recording-<unix time>-<frequency>Hz-<rate>sps.iq` to the current directory, for
+example `recording-1796489500-100300000Hz-1024000sps.iq`. The file contains interleaved unsigned
+8-bit I/Q pairs at the current sample rate (1,024,000 samples per second by default), the same raw
+format as the `rtl_sdr` command-line tool. The file has no header, so the centre frequency and the
+sample rate are stored in the name. Recordings grow quickly, at about 2 MB per second at the
+default rate.
+
+## Playback
+
+`L` opens a list of the `.iq` and `.cu8` files in the current directory, newest first. Select one
+with `Up`/`Down` and press `Enter`. The recording is played at real-time speed through the same
+spectrum, waterfall, demodulator and audio path as the live radio, so you can change the mode
+(`M`), the FFT size (`X`) and the frame rate (`+`/`-`) while it plays. The status line shows the
+position, for example `PLAY 0:12/1:05`. Press `L` again to stop and return to the radio.
+Playback also ends at the end of the file.
+
+Like the preset menu, the list can rename and delete recordings: `E` renames the selected file and
+`D` deletes it. Deleting cannot be undone, so `D` has to be pressed twice on the same entry. A
+rename only changes the first part of the name. The frequency, sample rate and extension are kept,
+so the recording still plays correctly, for example `recording-1796489500-100300000Hz-1024000sps.iq`
+renamed to `airport` becomes `airport-100300000Hz-1024000sps.iq`. Both keys are disabled while a
+recording is running. The list shows each entry as its name, frequency, sample rate and length.
+
+The frequency and sample rate of a recording are taken from its name. Files made with `R` have
+them. For other files, such as those from the `rtl_sdr` tool, add them to the name, for example
+`fm-98300000Hz-1024000sps.iq` (parts are separated by `-` or `_`). Without them, the file is
+played at 1.024 MS/s and shown at the radio's current frequency. A wrong sample rate changes the
+speed and pitch of the audio.
+
+The radio is not used during playback, so its controls (`F`, `G`, `B`, `C`, `V`, `R`, `P` and
+`S`) are disabled until you stop. Recording and playback cannot run at the same time. There is no
+seeking, pausing or looping yet.
 
 ## Project layout
 

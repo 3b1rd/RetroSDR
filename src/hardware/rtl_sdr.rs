@@ -120,6 +120,17 @@ impl RtlSdrSource {
         self.center_frequency
     }
 
+    /// Discards the samples buffered by the device and the driver.
+    ///
+    /// Useful after the device was not read for a while, so the next read starts with fresh data.
+    pub fn flush_buffer(&mut self) {
+        // SAFETY: `self.device` is an open handle. Flushing is best-effort, so the return code is
+        // ignored.
+        unsafe {
+            rtlsdr_reset_buffer(self.device);
+        }
+    }
+
     /// Returns the frequency correction last applied, in parts per million.
     pub fn freq_correction(&self) -> i32 {
         self.ppm

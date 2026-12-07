@@ -114,6 +114,10 @@ pub struct AppSettings {
     pub gain: i32,
     /// Audio output volume in the range `0.0..=1.0`.
     pub volume: f32,
+    /// `true` while the squelch is switched on.
+    pub squelch: bool,
+    /// Squelch threshold in dBFS: the audio is muted while the channel level is below it.
+    pub squelch_level: f32,
 }
 
 impl Default for AppSettings {
@@ -128,6 +132,8 @@ impl Default for AppSettings {
             gain_manual: false,
             gain: 0,
             volume: 0.15,
+            squelch: false,
+            squelch_level: -65.0,
         }
     }
 }

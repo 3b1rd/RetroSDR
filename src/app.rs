@@ -1,8 +1,9 @@
 //! The terminal user interface: input handling, the main processing loop and rendering.
 //!
 //! The application is single-threaded. Every pass of the main loop handles at most one key
-//! press, reads one block of samples from the radio, feeds the audio output, updates the
-//! spectrum and waterfall, and redraws the screen at the target frame rate.
+//! press, reads one block of samples from the radio (or from a recording during playback), feeds
+//! the audio output, updates the spectrum and waterfall, and redraws the screen at the target
+//! frame rate.
 //!
 //! Input is modal. While a prompt (frequency, gain, ppm or preset name) is open, the loop only
 //! redraws and polls the keyboard, so sampling, audio and recording pause until it closes.
@@ -13,7 +14,7 @@ use crate::core::config::{
     AppSettings, Preset, is_reserved_name, load_presets, load_settings, save_presets, save_settings,
 };
 use crate::dsp::{DemodMode, Demodulator, SpectrumAnalyzer};
-use crate::hardware::RtlSdrSource;
+use crate::hardware::{IqFileSource, RtlSdrSource};
 use crate::recording::IqRecorder;
 use crate::scanner::{ScanConfig, Scanner};
 use anyhow::Result;
@@ -33,12 +34,19 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
+    fs,
     io::{self, Stdout},
+    path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Default FFT size, used when the saved value is not a supported size.
 const FFT_SIZE: usize = 2048;
+/// Longest name that can be typed for a preset.
+const PRESET_NAME_LIMIT: usize = 32;
+/// Longest name that can be typed for a recording.
+const RECORDING_NAME_LIMIT: usize = 48;
 /// Number of spectrum lines kept as waterfall history.
 const WATERFALL_ROWS: usize = 256;
 /// Fallback centre frequency in hertz, used when the saved frequency is zero.
@@ -50,6 +58,18 @@ const SAMPLE_RATE: u32 = 1_024_000;
 const SAMPLE_RATES: [u32; 5] = [250_000, 1_024_000, 1_200_000, 2_048_000, 2_400_000];
 /// How long a status message stays visible.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The status area wraps onto at most this many lines (fewer on short terminals).
+const MAX_STATUS_LINES: usize = 5;
+/// `settings.toml` is written at most this often while settings keep changing.
+const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// When the squelch is switched on, its threshold is set this far above the current level.
+const SQUELCH_MARGIN_DB: f32 = 6.0;
+/// Range of the squelch threshold in dBFS.
+const SQUELCH_MIN_DB: f32 = -110.0;
+const SQUELCH_MAX_DB: f32 = 0.0;
+/// If playback falls this far behind real time (for example while a prompt was open), it resumes
+/// from the current position instead of racing through the backlog.
+const PLAYBACK_MAX_LAG: Duration = Duration::from_millis(250);
 
 /// The terminal type used for all drawing.
 type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -75,7 +95,14 @@ pub fn run() -> Result<()> {
         settings.sample_rate = SAMPLE_RATE;
     }
     settings.ppm = settings.ppm.clamp(-999, 999);
+    if !settings.volume.is_finite() {
+        settings.volume = AppSettings::default().volume;
+    }
     settings.volume = settings.volume.clamp(0.0, 1.0);
+    if !settings.squelch_level.is_finite() {
+        settings.squelch_level = AppSettings::default().squelch_level;
+    }
+    settings.squelch_level = settings.squelch_level.clamp(SQUELCH_MIN_DB, SQUELCH_MAX_DB);
 
     let mut source = RtlSdrSource::open(0, settings.frequency, settings.sample_rate)?;
 
@@ -117,6 +144,79 @@ pub fn run() -> Result<()> {
     terminal.show_cursor()?;
 
     result
+}
+
+/// A recording that is being played back instead of the live radio.
+struct Playback {
+    source: IqFileSource,
+    /// Frequency shown on screen, in hertz. Recordings carry no header, so it comes from the file
+    /// name or, failing that, from the radio's current tuning.
+    frequency: u32,
+    /// Sample rate of the recording in samples per second.
+    sample_rate: u32,
+    total_samples: u64,
+    played: u64,
+    // Real-time pacing: `anchor_samples` samples had been played at `anchor_time`.
+    anchor_time: Instant,
+    anchor_samples: u64,
+}
+
+/// One entry in the list of recordings.
+struct RecordingFile {
+    path: PathBuf,
+    /// Centre frequency in hertz, if the file name records it.
+    frequency: Option<u32>,
+    /// Sample rate in samples per second, if the file name records it.
+    sample_rate: Option<u32>,
+    samples: u64,
+    /// Text shown in the list.
+    label: String,
+}
+
+/// The open list of recordings and the selected entry.
+struct FileMenu {
+    files: Vec<RecordingFile>,
+    selected: usize,
+    /// Entry that `D` was pressed on once. A second press on the same entry deletes the file.
+    confirm_delete: Option<usize>,
+}
+
+/// What the name prompt is renaming, as an index into the preset list or the recording list.
+enum NameTarget {
+    Preset(usize),
+    Recording(usize),
+}
+
+/// Values shown in the status line that are not part of the signal display itself.
+struct Readout {
+    volume: f32,
+    /// Squelch threshold in dBFS, or `None` while the squelch is off.
+    squelch_db: Option<f32>,
+    /// Current level of the channel in dBFS. Only measured while the squelch is on.
+    signal_db: f32,
+    /// Whether the status line, frequency axis and key hints are hidden so that the spectrum
+    /// and the waterfall can use the whole screen.
+    expanded: bool,
+}
+
+/// The parts of the live state that are saved in `settings.toml`, besides what the radio itself
+/// reports.
+struct LiveState {
+    mode: DemodMode,
+    fft_size: usize,
+    target_fps: u32,
+    gain_manual: bool,
+    gain: i32,
+    volume: f32,
+    squelch: bool,
+    squelch_level: f32,
+}
+
+/// Tracks when `settings.toml` was last written, so that quick successive changes (a held key, a
+/// running scan) end up in one write.
+struct SettingsSync {
+    dirty: bool,
+    last_saved: Instant,
 }
 
 /// Measures the achieved frame rate over windows of one second.
@@ -197,6 +297,24 @@ fn run_ui(
     let mut current_gain = if gain_manual { settings.gain } else { 0i32 };
 
     let mut recorder: Option<IqRecorder> = None;
+    // Volume and squelch. The squelch measures the level of the channel around the centre
+    // frequency and mutes the audio below the threshold, with a short hold time.
+    let mut volume = settings.volume;
+    let mut squelch_enabled = settings.squelch;
+    let mut squelch_level = settings.squelch_level;
+    let mut signal_level = -120.0f32;
+    let mut squelch_hold = 0u32;
+    let mut squelch_gate = if squelch_enabled { 0.0f32 } else { 1.0f32 };
+    // Space hides the status line, axis and key hints and gives their rows to the plots.
+    let mut expanded = false;
+    let mut settings_sync = SettingsSync {
+        dirty: false,
+        last_saved: Instant::now(),
+    };
+    // Playback of a recorded IQ file instead of the live radio, and the list used to pick one.
+    let mut playback: Option<Playback> = None;
+    let mut was_playing = false;
+    let mut file_menu: Option<FileMenu> = None;
     let mut scanner: Option<Scanner> = None;
     // Set after every retune. The next block may still contain samples taken before the tuner
     // settled, so it is discarded.
@@ -208,19 +326,64 @@ fn run_ui(
     let mut show_presets = false;
     let mut editing_preset_name = false;
     let mut preset_name_input = String::new();
-    let mut preset_name_target: Option<usize> = None;
+    let mut name_target: Option<NameTarget> = None;
 
     // Each pass persists any changed settings, then runs whichever input mode is active.
     loop {
-        sync_settings(
-            &mut settings,
-            &source,
-            demod_mode,
+        let live = LiveState {
+            mode: demod_mode,
             fft_size,
             target_fps,
             gain_manual,
-            current_gain,
-        )?;
+            gain: current_gain,
+            volume,
+            squelch: squelch_enabled,
+            squelch_level,
+        };
+        sync_settings(&mut settings, &source, &live, &mut settings_sync, false)?;
+
+        // What the display and the signal path currently show: the recording during playback,
+        // otherwise the radio.
+        let playing = playback.is_some();
+        let view_frequency = playback
+            .as_ref()
+            .map_or(source.center_frequency(), |play| play.frequency);
+        let view_rate = playback
+            .as_ref()
+            .map_or(source.sample_rate(), |play| play.sample_rate);
+
+        // Switching between the radio and a recording starts the signal path from a clean state.
+        if playing != was_playing {
+            was_playing = playing;
+            demodulator = Demodulator::new(demod_mode, view_rate);
+            audio_filter = 0.0;
+            resample_phase = 0;
+            spectrum.fill(-100.0);
+            waterfall.clear();
+
+            if !playing {
+                // The radio was not read during playback, so drop what piled up meanwhile.
+                source.flush_buffer();
+            }
+        }
+
+        // Status indicator: playback position, or recording.
+        let activity = match (&playback, recorder.is_some()) {
+            (Some(play), _) => format!(
+                "PLAY {}/{}",
+                format_duration(play.played / u64::from(play.sample_rate)),
+                format_duration(play.total_samples / u64::from(play.sample_rate)),
+            ),
+            (None, true) => "REC".to_string(),
+            (None, false) => String::new(),
+        };
+
+        let readout = Readout {
+            volume,
+            squelch_db: squelch_enabled.then_some(squelch_level),
+            signal_db: signal_level,
+            expanded,
+        };
 
         // Prompt: preset name. Sampling is paused while it is open.
         if editing_preset_name {
@@ -234,8 +397,8 @@ fn run_ui(
                 terminal,
                 &spectrum,
                 &waterfall,
-                source.center_frequency(),
-                source.sample_rate(),
+                view_frequency,
+                view_rate,
                 fft_size,
                 false,
                 "",
@@ -250,12 +413,19 @@ fn run_ui(
                 &presets,
                 preset_selected,
                 show_presets,
-                recorder.is_some(),
+                &activity,
                 true,
                 &preset_name_input,
                 source.freq_correction(),
                 false,
+                file_menu.as_ref(),
+                &readout,
             )?;
+
+            let name_limit = match name_target {
+                Some(NameTarget::Recording(_)) => RECORDING_NAME_LIMIT,
+                _ => PRESET_NAME_LIMIT,
+            };
 
             if event::poll(Duration::from_millis(50))? {
                 if let Event::Key(key) = event::read()? {
@@ -264,14 +434,15 @@ fn run_ui(
                             KeyCode::Esc => {
                                 editing_preset_name = false;
                                 preset_name_input.clear();
-                                preset_name_target = None;
+                                name_target = None;
                                 message.clear();
                             }
                             KeyCode::Backspace => {
                                 preset_name_input.pop();
                             }
                             KeyCode::Char(c)
-                                if !c.is_control() && preset_name_input.chars().count() < 32 =>
+                                if !c.is_control()
+                                    && preset_name_input.chars().count() < name_limit =>
                             {
                                 preset_name_input.push(c);
                             }
@@ -280,24 +451,40 @@ fn run_ui(
 
                                 if name.is_empty() {
                                     message = "Name cannot be empty".into();
+                                } else if let Some(NameTarget::Recording(index)) = name_target {
+                                    let renamed = file_menu
+                                        .as_ref()
+                                        .and_then(|menu| menu.files.get(index))
+                                        .map(|file| rename_recording(&file.path, &name));
+
+                                    match renamed {
+                                        Some(Err(error)) => message = error,
+                                        Some(Ok(())) => {
+                                            if let Some(menu) = file_menu.as_mut() {
+                                                menu.files = list_recordings();
+                                                menu.selected = menu
+                                                    .selected
+                                                    .min(menu.files.len().saturating_sub(1));
+                                                menu.confirm_delete = None;
+                                            }
+                                            message = "Recording renamed".into();
+                                            editing_preset_name = false;
+                                            preset_name_input.clear();
+                                            name_target = None;
+                                        }
+                                        None => {
+                                            editing_preset_name = false;
+                                            preset_name_input.clear();
+                                            name_target = None;
+                                        }
+                                    }
                                 } else if is_reserved_name(&name) {
                                     message = "\"Default\" is a reserved name".into();
                                 } else {
-                                    if let Some(index) = preset_name_target {
+                                    if let Some(NameTarget::Preset(index)) = name_target {
                                         if let Some(preset) = presets.get_mut(index) {
                                             preset.name = name;
                                         }
-                                    } else {
-                                        presets.push(capture_preset(
-                                            name,
-                                            &source,
-                                            demod_mode,
-                                            fft_size,
-                                            target_fps,
-                                            gain_manual,
-                                            current_gain,
-                                        ));
-                                        preset_selected = presets.len() - 1;
                                     }
 
                                     match save_presets(&presets) {
@@ -305,7 +492,7 @@ fn run_ui(
                                             message = "Preset saved".into();
                                             editing_preset_name = false;
                                             preset_name_input.clear();
-                                            preset_name_target = None;
+                                            name_target = None;
                                         }
                                         Err(error) => {
                                             message = error.to_string();
@@ -339,8 +526,8 @@ fn run_ui(
                 terminal,
                 &spectrum,
                 &waterfall,
-                source.center_frequency(),
-                source.sample_rate(),
+                view_frequency,
+                view_rate,
                 fft_size,
                 false,
                 "",
@@ -355,11 +542,13 @@ fn run_ui(
                 &presets,
                 preset_selected,
                 show_presets,
-                recorder.is_some(),
+                &activity,
                 editing_preset_name,
                 &preset_name_input,
                 source.freq_correction(),
                 false,
+                None,
+                &readout,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -421,8 +610,8 @@ fn run_ui(
                 terminal,
                 &spectrum,
                 &waterfall,
-                source.center_frequency(),
-                source.sample_rate(),
+                view_frequency,
+                view_rate,
                 fft_size,
                 true,
                 &frequency_input,
@@ -437,11 +626,13 @@ fn run_ui(
                 &presets,
                 preset_selected,
                 show_presets,
-                recorder.is_some(),
+                &activity,
                 editing_preset_name,
                 &preset_name_input,
                 source.freq_correction(),
                 false,
+                None,
+                &readout,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -552,8 +743,8 @@ fn run_ui(
                 terminal,
                 &spectrum,
                 &waterfall,
-                source.center_frequency(),
-                source.sample_rate(),
+                view_frequency,
+                view_rate,
                 fft_size,
                 false,
                 &ppm_input,
@@ -568,11 +759,13 @@ fn run_ui(
                 &presets,
                 preset_selected,
                 show_presets,
-                recorder.is_some(),
+                &activity,
                 editing_preset_name,
                 &preset_name_input,
                 source.freq_correction(),
                 true,
+                None,
+                &readout,
             )?;
 
             if event::poll(Duration::from_millis(50))? {
@@ -628,11 +821,149 @@ fn run_ui(
             last_message.clear();
         }
 
-        // Normal mode: poll the keyboard only briefly so that sampling is not held up.
-        if event::poll(Duration::from_millis(1))? {
+        // Normal mode: only check whether a key is waiting. Waiting here would cap the sample
+        // throughput, and the read below already paces the loop (it blocks on the radio and
+        // sleeps during playback).
+        if event::poll(Duration::ZERO)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
+                        // Recording list keys. While the list is open it takes all input.
+                        KeyCode::Esc if file_menu.is_some() => {
+                            file_menu = None;
+                        }
+                        KeyCode::Up if file_menu.is_some() => {
+                            if let Some(menu) = file_menu.as_mut() {
+                                menu.selected = menu.selected.saturating_sub(1);
+                                menu.confirm_delete = None;
+                            }
+                        }
+                        KeyCode::Down if file_menu.is_some() => {
+                            if let Some(menu) = file_menu.as_mut() {
+                                if !menu.files.is_empty() {
+                                    menu.selected = (menu.selected + 1).min(menu.files.len() - 1);
+                                }
+                                menu.confirm_delete = None;
+                            }
+                        }
+                        KeyCode::Enter if file_menu.is_some() => {
+                            let chosen = file_menu
+                                .as_ref()
+                                .and_then(|menu| menu.files.get(menu.selected))
+                                .map(|file| {
+                                    (
+                                        file.path.clone(),
+                                        file.frequency,
+                                        file.sample_rate,
+                                        file.samples,
+                                    )
+                                });
+
+                            if recorder.is_some() {
+                                message = "Stop recording first".into();
+                                file_menu = None;
+                            } else if let Some((path, file_frequency, file_rate, total_samples)) =
+                                chosen
+                            {
+                                // Files without the details in their name are assumed to use the
+                                // default rate and the radio's current frequency.
+                                let rate = file_rate.unwrap_or(SAMPLE_RATE);
+                                let frequency =
+                                    file_frequency.unwrap_or(source.center_frequency());
+
+                                match IqFileSource::open(&path, rate) {
+                                    Ok(opened) => {
+                                        // A scan would retune the radio, which playback ignores.
+                                        scanner = None;
+                                        scan_discard_block = false;
+
+                                        playback = Some(Playback {
+                                            source: opened,
+                                            frequency,
+                                            sample_rate: rate,
+                                            total_samples,
+                                            played: 0,
+                                            anchor_time: Instant::now(),
+                                            anchor_samples: 0,
+                                        });
+                                        file_menu = None;
+                                        message.clear();
+                                        // Let the top of the loop reset the signal path first.
+                                        continue;
+                                    }
+                                    Err(error) => message = error.to_string(),
+                                }
+                            }
+                        }
+                        // E: rename the selected recording. Its frequency and sample rate stay in the
+                        // file name, because playback needs them.
+                        KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('d') | KeyCode::Char('D')
+                            if file_menu.is_some() && recorder.is_some() =>
+                        {
+                            // The file being recorded is in the list, so it must stay as it is.
+                            message = "Stop recording first".into();
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') if file_menu.is_some() => {
+                            let selected = file_menu.as_ref().and_then(|menu| {
+                                menu.files
+                                    .get(menu.selected)
+                                    .map(|file| (menu.selected, recording_file_name(&file.path)))
+                            });
+
+                            if let Some((index, name)) = selected {
+                                preset_name_input = recording_title(&name).to_string();
+                                name_target = Some(NameTarget::Recording(index));
+                                editing_preset_name = true;
+                                message.clear();
+                            }
+                        }
+                        // D: delete the selected recording. A recording cannot be recovered, so the
+                        // key has to be pressed twice on the same entry.
+                        KeyCode::Char('d') | KeyCode::Char('D') if file_menu.is_some() => {
+                            if let Some(menu) = file_menu.as_mut() {
+                                if let Some(file) = menu.files.get(menu.selected) {
+                                    if menu.confirm_delete == Some(menu.selected) {
+                                        match fs::remove_file(&file.path) {
+                                            Ok(()) => message = "Recording deleted".into(),
+                                            Err(error) => message = error.to_string(),
+                                        }
+
+                                        menu.files = list_recordings();
+                                        menu.selected =
+                                            menu.selected.min(menu.files.len().saturating_sub(1));
+                                        menu.confirm_delete = None;
+                                    } else {
+                                        menu.confirm_delete = Some(menu.selected);
+                                        message = "Press D again to delete".into();
+                                    }
+                                }
+                            }
+                        }
+                        // Anything else is ignored while the list is open.
+                        _ if file_menu.is_some() => {}
+                        // The radio is not used during playback, so its controls are disabled.
+                        KeyCode::Char(
+                            'f' | 'F' | 'g' | 'G' | 'b' | 'B' | 'c' | 'C' | 'v' | 'V' | 'r' | 'R'
+                            | 'p' | 'P' | 's' | 'S',
+                        ) if playback.is_some() => {
+                            message = "Stop playback first (L)".into();
+                        }
+                        // L: open the list of recordings, or stop playback and go back to the
+                        // radio.
+                        KeyCode::Char('l') | KeyCode::Char('L') if !show_presets => {
+                            if playback.is_some() {
+                                playback = None;
+                                message = "Playback stopped".into();
+                                continue;
+                            }
+
+                            file_menu = Some(FileMenu {
+                                files: list_recordings(),
+                                selected: 0,
+                                confirm_delete: None,
+                            });
+                            message.clear();
+                        }
                         // Preset menu keys. They apply only while the menu is open.
                         KeyCode::Esc if show_presets => {
                             show_presets = false;
@@ -663,19 +994,13 @@ fn run_ui(
                                 Err(error) => message = error.to_string(),
                             }
                         }
-                        KeyCode::Char('n') | KeyCode::Char('N') if show_presets => {
-                            preset_name_input.clear();
-                            preset_name_target = None;
-                            editing_preset_name = true;
-                            message.clear();
-                        }
                         KeyCode::Char('e') | KeyCode::Char('E') if show_presets => {
                             if let Some(preset) = presets.get(preset_selected) {
                                 if preset.builtin {
                                     message = "Default cannot be renamed".into();
                                 } else {
                                     preset_name_input = preset.name.clone();
-                                    preset_name_target = Some(preset_selected);
+                                    name_target = Some(NameTarget::Preset(preset_selected));
                                     editing_preset_name = true;
                                     message.clear();
                                 }
@@ -780,6 +1105,38 @@ fn run_ui(
                                 message = "SCAN START FREQUENCY (Hz)".into();
                             }
                         }
+                        // N: switch the squelch on or off. Switching it on sets the threshold a few
+                        // dB above the current level, so tune to an empty channel first.
+                        KeyCode::Char('n') | KeyCode::Char('N') if !show_presets => {
+                            squelch_enabled = !squelch_enabled;
+
+                            if squelch_enabled {
+                                signal_level = channel_level(&spectrum, view_rate, demod_mode);
+                                squelch_level = (signal_level + SQUELCH_MARGIN_DB)
+                                    .clamp(SQUELCH_MIN_DB, SQUELCH_MAX_DB);
+                                squelch_hold = 0;
+                                squelch_gate = 0.0;
+                                message = format!("Squelch {squelch_level:.0} dB");
+                            } else {
+                                message = "Squelch off".into();
+                            }
+                        }
+                        // Left and right: squelch threshold in 1 dB steps.
+                        KeyCode::Left if squelch_enabled => {
+                            squelch_level = (squelch_level - 1.0).max(SQUELCH_MIN_DB);
+                        }
+                        KeyCode::Right if squelch_enabled => {
+                            squelch_level = (squelch_level + 1.0).min(SQUELCH_MAX_DB);
+                        }
+                        // Up and down: volume in steps of 5 %.
+                        KeyCode::Up => {
+                            volume = (((volume * 20.0).round() + 1.0) / 20.0).min(1.0);
+                            audio.set_volume(volume);
+                        }
+                        KeyCode::Down => {
+                            volume = (((volume * 20.0).round() - 1.0) / 20.0).max(0.0);
+                            audio.set_volume(volume);
+                        }
                         // Q or Esc: quit. While the preset menu is open, Esc closes it instead.
                         KeyCode::Char('q') | KeyCode::Esc if !show_presets => break,
                         // P: open the preset menu.
@@ -807,7 +1164,7 @@ fn run_ui(
                                 Err(error) => message = error.to_string(),
                             }
                         }
-                        // R: start or stop recording raw IQ samples to `recording-<unix time>.iq`.
+                        // R: start or stop recording raw IQ samples, see `recording_filename`.
                         KeyCode::Char('r') | KeyCode::Char('R') => {
                             if let Some(active) = recorder.take() {
                                 let count = active.samples_written();
@@ -820,7 +1177,11 @@ fn run_ui(
                                     .duration_since(UNIX_EPOCH)
                                     .unwrap_or_default()
                                     .as_secs();
-                                let filename = format!("recording-{stamp}.iq");
+                                let filename = recording_filename(
+                                    stamp,
+                                    source.center_frequency(),
+                                    source.sample_rate(),
+                                );
                                 match IqRecorder::create(&filename) {
                                     Ok(new_recorder) => {
                                         recorder = Some(new_recorder);
@@ -907,6 +1268,11 @@ fn run_ui(
                             waterfall.clear();
                             message.clear();
                         }
+                        // Space: hide or show the status line, axis and key hints. The spectrum and
+                        // the waterfall grow into the freed rows.
+                        KeyCode::Char(' ') if !show_presets => {
+                            expanded = !expanded;
+                        }
                         // M: cycle through the demodulation modes.
                         KeyCode::Char('m') | KeyCode::Char('M') => {
                             demod_mode = match demod_mode {
@@ -928,10 +1294,36 @@ fn run_ui(
             }
         }
 
-        // Blocks until the radio delivers a full block, which also paces the loop.
-        let count = source.read_samples(&mut samples)?;
+        // Playback reads the recording at real-time speed. The radio read blocks until a full
+        // block has arrived, which paces the loop.
+        let count = if let Some(play) = playback.as_mut() {
+            let due = play.anchor_time
+                + Duration::from_secs_f64(
+                    (play.played - play.anchor_samples) as f64 / f64::from(play.sample_rate),
+                );
+            let now = Instant::now();
+
+            if due > now {
+                thread::sleep(due - now);
+            } else if now - due > PLAYBACK_MAX_LAG {
+                // The loop was held up, for example by a prompt. Carry on from here.
+                play.anchor_time = now;
+                play.anchor_samples = play.played;
+            }
+
+            let read = play.source.read_samples(&mut samples)?;
+            play.played += read as u64;
+            read
+        } else {
+            source.read_samples(&mut samples)?
+        };
 
         if count == 0 {
+            // An empty read at the end of a recording means playback is over.
+            if playback.is_some() {
+                playback = None;
+                message = "Playback finished".into();
+            }
             continue;
         }
 
@@ -951,11 +1343,36 @@ fn run_ui(
             }
         }
 
+        // Spectrum of this block, computed once and used for the display and for the squelch.
+        // During a scan it is only needed here while the squelch is on, because a scan
+        // otherwise analyses one block per frame.
+        let mut block_spectrum: Option<Vec<f32>> = None;
+        if count == fft_size && (!scanning || squelch_enabled) {
+            block_spectrum = Some(analyzer.process(&samples)?);
+        }
+
+        // Squelch: the audio is muted unless the channel level reaches the threshold. The gate
+        // stays open for a short hold time after the level drops, so pauses in speech do not
+        // chop up the audio.
+        if squelch_enabled {
+            if let Some(block) = block_spectrum.as_deref() {
+                signal_level = channel_level(block, view_rate, demod_mode);
+                let hold_blocks = ((u64::from(view_rate) * 3 / 10) / fft_size as u64).max(1) as u32;
+
+                if signal_level >= squelch_level {
+                    squelch_hold = hold_blocks;
+                } else {
+                    squelch_hold = squelch_hold.saturating_sub(1);
+                }
+            }
+        }
+        let squelch_open = !squelch_enabled || squelch_hold > 0;
+
         // Demodulate, low-pass filter, then resample for the audio device. This also runs
         // during a scan, so each frequency is heard in the selected mode while the scanner
         // dwells on it.
         let demodulated = demodulator.process(&samples[..count]);
-        let input_rate = source.sample_rate() as u64;
+        let input_rate = u64::from(view_rate);
         let output_rate = audio.sample_rate() as u64;
 
         for value in demodulated {
@@ -966,7 +1383,11 @@ fn run_ui(
             resample_phase += output_rate;
             if resample_phase >= input_rate {
                 resample_phase -= input_rate;
-                audio_samples.push(audio_filter * 2.0);
+                // Fade the squelch gate over a couple of milliseconds. Switching it abruptly
+                // would click.
+                let gate_target = if squelch_open { 1.0 } else { 0.0 };
+                squelch_gate += 0.01 * (gate_target - squelch_gate);
+                audio_samples.push(audio_filter * 2.0 * squelch_gate);
             }
         }
 
@@ -984,7 +1405,10 @@ fn run_ui(
                 continue;
             }
 
-            spectrum = analyzer.process(&samples[..count])?;
+            spectrum = match block_spectrum.take() {
+                Some(block) => block,
+                None => analyzer.process(&samples[..count])?,
+            };
 
             // Each measured frequency becomes a new waterfall row.
             waterfall.push_back(spectrum.clone());
@@ -1021,8 +1445,8 @@ fn run_ui(
                 terminal,
                 &spectrum,
                 &waterfall,
-                source.center_frequency(),
-                source.sample_rate(),
+                view_frequency,
+                view_rate,
                 fft_size,
                 false,
                 "",
@@ -1037,11 +1461,13 @@ fn run_ui(
                 &presets,
                 preset_selected,
                 show_presets,
-                recorder.is_some(),
+                &activity,
                 editing_preset_name,
                 &preset_name_input,
                 source.freq_correction(),
                 false,
+                file_menu.as_ref(),
+                &readout,
             )?;
 
             let next_frequency = if let Some(active) = scanner.as_mut() {
@@ -1055,8 +1481,10 @@ fn run_ui(
                     Ok(()) => {
                         scan_discard_block = true;
                         // Start the new frequency from a clean state, so the last sample of the
-                        // previous one does not produce a click.
+                        // previous one does not produce a click, and so the squelch decides
+                        // afresh.
                         demodulator.reset();
+                        squelch_hold = 0;
                         message = format!("SCAN {:.2} MHz", frequency as f64 / 1_000_000.0);
                     }
                     Err(error) => {
@@ -1077,8 +1505,8 @@ fn run_ui(
         }
 
         // Update the spectrum and waterfall only from complete blocks.
-        if count == fft_size {
-            spectrum = analyzer.process(&samples)?;
+        if let Some(block) = block_spectrum.take() {
+            spectrum = block;
             waterfall.push_back(spectrum.clone());
 
             if waterfall.len() > WATERFALL_ROWS {
@@ -1095,8 +1523,8 @@ fn run_ui(
             terminal,
             &spectrum,
             &waterfall,
-            source.center_frequency(),
-            source.sample_rate(),
+            view_frequency,
+            view_rate,
             fft_size,
             false,
             "",
@@ -1111,24 +1539,28 @@ fn run_ui(
             &presets,
             preset_selected,
             show_presets,
-            recorder.is_some(),
+            &activity,
             editing_preset_name,
             &preset_name_input,
             source.freq_correction(),
             false,
+            file_menu.as_ref(),
+            &readout,
         )?;
     }
 
     // Persist the final state and finish any recording in progress.
-    sync_settings(
-        &mut settings,
-        &source,
-        demod_mode,
+    let live = LiveState {
+        mode: demod_mode,
         fft_size,
         target_fps,
         gain_manual,
-        current_gain,
-    )?;
+        gain: current_gain,
+        volume,
+        squelch: squelch_enabled,
+        squelch_level,
+    };
+    sync_settings(&mut settings, &source, &live, &mut settings_sync, true)?;
 
     if let Some(active) = recorder.take() {
         active.finish()?;
@@ -1137,38 +1569,50 @@ fn run_ui(
     Ok(())
 }
 
-/// Copies the live state into `settings` and saves `settings.toml`, but only when something
-/// changed, so the file is not rewritten on every pass of the main loop.
+/// Copies the live state into `settings` and saves `settings.toml` when something changed.
+///
+/// Writes happen at most once per `SETTINGS_SAVE_INTERVAL`, so the file is not rewritten on every
+/// pass of the main loop or on every step of a scan. `force` writes pending changes immediately.
 fn sync_settings(
     settings: &mut AppSettings,
     source: &RtlSdrSource,
-    mode: DemodMode,
-    fft_size: usize,
-    target_fps: u32,
-    gain_manual: bool,
-    gain: i32,
+    live: &LiveState,
+    sync: &mut SettingsSync,
+    force: bool,
 ) -> Result<()> {
     let changed = settings.frequency != source.center_frequency()
-        || settings.mode != mode_label(mode)
-        || settings.fft_size != fft_size
-        || settings.target_fps != target_fps
+        || settings.mode != mode_label(live.mode)
+        || settings.fft_size != live.fft_size
+        || settings.target_fps != live.target_fps
         || settings.sample_rate != source.sample_rate()
         || settings.ppm != source.freq_correction()
-        || settings.gain_manual != gain_manual
-        || (gain_manual && settings.gain != gain);
+        || settings.gain_manual != live.gain_manual
+        || (live.gain_manual && settings.gain != live.gain)
+        || settings.volume != live.volume
+        || settings.squelch != live.squelch
+        || settings.squelch_level != live.squelch_level;
 
     if changed {
         settings.frequency = source.center_frequency();
-        settings.mode = mode_label(mode).to_string();
-        settings.fft_size = fft_size;
-        settings.target_fps = target_fps;
+        settings.mode = mode_label(live.mode).to_string();
+        settings.fft_size = live.fft_size;
+        settings.target_fps = live.target_fps;
         settings.sample_rate = source.sample_rate();
         settings.ppm = source.freq_correction();
-        settings.gain_manual = gain_manual;
-        if gain_manual {
-            settings.gain = gain;
+        settings.gain_manual = live.gain_manual;
+        if live.gain_manual {
+            settings.gain = live.gain;
         }
+        settings.volume = live.volume;
+        settings.squelch = live.squelch;
+        settings.squelch_level = live.squelch_level;
+        sync.dirty = true;
+    }
+
+    if sync.dirty && (force || sync.last_saved.elapsed() >= SETTINGS_SAVE_INTERVAL) {
         save_settings(settings)?;
+        sync.dirty = false;
+        sync.last_saved = Instant::now();
     }
 
     Ok(())
@@ -1273,6 +1717,291 @@ fn tune_radio(
     }
 }
 
+/// Distributes items over lines of `width` columns, with one space between neighbours.
+///
+/// `widths` holds the width of each item. The result lists, for each line, the indices of the
+/// items on it. Items wider than a line are skipped. Once `max_lines` lines are full, the
+/// remaining items are dropped.
+fn pack_lines(widths: &[usize], width: usize, max_lines: usize) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+    // Columns used on the last line.
+    let mut used = 0usize;
+
+    for (index, item_width) in widths.iter().copied().enumerate() {
+        if item_width == 0 || item_width > width {
+            continue;
+        }
+
+        let current_is_empty = lines.last().is_none_or(|line| line.is_empty());
+        let needed = if current_is_empty {
+            item_width
+        } else {
+            used + 1 + item_width
+        };
+
+        if needed <= width {
+            if let Some(line) = lines.last_mut() {
+                line.push(index);
+            }
+            used = needed;
+        } else if lines.len() < max_lines {
+            lines.push(vec![index]);
+            used = item_width;
+        } else {
+            break;
+        }
+    }
+
+    lines.retain(|line| !line.is_empty());
+    lines
+}
+
+/// Lays out styled status items on up to `max_lines` lines of `width` columns, see `pack_lines`.
+fn wrap_status(items: Vec<(String, Style)>, width: usize, max_lines: usize) -> Vec<Line<'static>> {
+    let widths: Vec<usize> = items
+        .iter()
+        .map(|(text, _)| text.chars().count())
+        .collect();
+    let layout = pack_lines(&widths, width, max_lines);
+
+    // Each item is handed out exactly once, in order.
+    let mut items: Vec<Option<(String, Style)>> = items.into_iter().map(Some).collect();
+
+    layout
+        .into_iter()
+        .map(|line| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+
+            for index in line {
+                if let Some((text, style)) = items[index].take() {
+                    if !spans.is_empty() {
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(Span::styled(text, style));
+                }
+            }
+
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Average level, in dBFS, of the spectrum bins that make up the channel around the centre.
+///
+/// The width of the channel depends on the mode. The bins right at the centre are left out,
+/// because RTL-SDR dongles show a constant spike there (the DC offset) that would keep the
+/// squelch open. Averaging, rather than taking the peak, also keeps single narrow spurs from
+/// opening it.
+fn channel_level(spectrum: &[f32], sample_rate: u32, mode: DemodMode) -> f32 {
+    const SILENCE: f32 = -120.0;
+
+    let size = spectrum.len();
+    if size < 16 {
+        return SILENCE;
+    }
+
+    let half_width_hz = match mode {
+        DemodMode::Wfm => 100_000.0,
+        DemodMode::Nfm => 8_000.0,
+        DemodMode::Am | DemodMode::Raw => 6_000.0,
+        DemodMode::Usb | DemodMode::Lsb | DemodMode::Dsb => 3_000.0,
+        DemodMode::Cw => 1_000.0,
+    };
+
+    let centre = size / 2;
+    let bin_width = sample_rate as f32 / size as f32;
+    let half_bins = ((half_width_hz / bin_width).ceil() as usize).clamp(3, centre - 1);
+
+    let first = centre - half_bins;
+    let last = (centre + half_bins).min(size - 1);
+
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+
+    for (index, value) in spectrum.iter().enumerate().take(last + 1).skip(first) {
+        // Skip the centre bin and its two neighbours.
+        if index.abs_diff(centre) <= 1 {
+            continue;
+        }
+
+        sum += *value;
+        count += 1;
+    }
+
+    if count == 0 {
+        SILENCE
+    } else {
+        sum / count as f32
+    }
+}
+
+/// File name for a new recording. The centre frequency and sample rate go into the name because
+/// the raw file has no header, and playback needs them.
+fn recording_filename(stamp: u64, frequency: u32, sample_rate: u32) -> String {
+    format!("recording-{stamp}-{frequency}Hz-{sample_rate}sps.iq")
+}
+
+/// Extracts the centre frequency (`...Hz`) and sample rate (`...sps`) from a recording's file
+/// name.
+///
+/// Parts are separated by `-` or `_`. Details that are missing, as in older recordings, are
+/// `None`.
+fn parse_recording_name(name: &str) -> (Option<u32>, Option<u32>) {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let mut frequency = None;
+    let mut sample_rate = None;
+
+    for part in stem.split(['-', '_']) {
+        if let Some(digits) = part.strip_suffix("Hz") {
+            frequency = digits.parse::<u32>().ok().filter(|value| *value > 0);
+        } else if let Some(digits) = part.strip_suffix("sps") {
+            sample_rate = digits.parse::<u32>().ok().filter(|value| *value > 0);
+        }
+    }
+
+    (frequency, sample_rate)
+}
+
+/// Whether `part` looks like the frequency (`...Hz`) or sample rate (`...sps`) of a recording
+/// name.
+fn is_recording_detail(part: &str) -> bool {
+    part.strip_suffix("Hz")
+        .or_else(|| part.strip_suffix("sps"))
+        .is_some_and(|digits| digits.parse::<u32>().is_ok_and(|value| value > 0))
+}
+
+/// The part of a recording's file name that can be renamed: the name without its extension and
+/// without the trailing frequency and sample rate.
+fn recording_title(name: &str) -> &str {
+    let mut title = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+
+    while let Some((head, last)) = title.rsplit_once(['-', '_']) {
+        if !is_recording_detail(last) {
+            break;
+        }
+        title = head;
+    }
+
+    title
+}
+
+/// Builds the file name of a renamed recording: the new title, followed by the frequency and
+/// sample rate found in the old name and by the old extension.
+fn renamed_recording_name(old_name: &str, title: &str) -> String {
+    let (frequency, sample_rate) = parse_recording_name(old_name);
+    let mut name = title.to_string();
+
+    if let Some(frequency) = frequency {
+        name.push_str(&format!("-{frequency}Hz"));
+    }
+    if let Some(sample_rate) = sample_rate {
+        name.push_str(&format!("-{sample_rate}sps"));
+    }
+    if let Some((_, extension)) = old_name.rsplit_once('.') {
+        name.push('.');
+        name.push_str(extension);
+    }
+
+    name
+}
+
+/// The file name of `path` as text.
+fn recording_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Renames a recording to `title`, keeping the details that playback reads from the name.
+/// Refuses to overwrite another file.
+fn rename_recording(path: &Path, title: &str) -> Result<(), String> {
+    if title.contains(['/', '\\']) {
+        return Err("Name cannot contain / or \\".into());
+    }
+
+    let new_path = path.with_file_name(renamed_recording_name(&recording_file_name(path), title));
+
+    if new_path == path {
+        return Ok(());
+    }
+    if new_path.exists() {
+        return Err("A file with this name exists".into());
+    }
+
+    fs::rename(path, &new_path).map_err(|error| error.to_string())
+}
+
+/// Formats a duration in seconds as `m:ss`, or `h:mm:ss` from one hour on.
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let secs = seconds % 60;
+
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Lists the `.iq` and `.cu8` files in the current directory, newest first.
+fn list_recordings() -> Vec<RecordingFile> {
+    let Ok(entries) = fs::read_dir(".") else {
+        return Vec::new();
+    };
+
+    let mut found: Vec<(SystemTime, RecordingFile)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_recording = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("iq") || extension.eq_ignore_ascii_case("cu8")
+            });
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+
+        if !is_recording || !metadata.is_file() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (frequency, sample_rate) = parse_recording_name(&name);
+        // Each sample is one I byte and one Q byte.
+        let samples = metadata.len() / 2;
+        let rate = sample_rate.unwrap_or(SAMPLE_RATE);
+        let duration = format_duration(samples / u64::from(rate));
+
+        let label = match frequency {
+            Some(hertz) => format!(
+                "{} {} {} {}",
+                recording_title(&name),
+                compact_frequency(hertz),
+                format_sample_rate(rate),
+                duration
+            ),
+            None => format!("{name} {duration}"),
+        };
+
+        found.push((
+            metadata.modified().unwrap_or(UNIX_EPOCH),
+            RecordingFile {
+                path,
+                frequency,
+                sample_rate,
+                samples,
+                label,
+            },
+        ));
+    }
+
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, file)| file).collect()
+}
+
 /// Returns the sample rate that follows `current` in [`SAMPLE_RATES`], wrapping around. A rate
 /// that is not in the list is followed by the first one.
 fn next_sample_rate(current: u32) -> u32 {
@@ -1350,11 +2079,13 @@ fn draw_ui(
     presets: &[Preset],
     preset_selected: usize,
     show_presets: bool,
-    recording: bool,
+    activity: &str,
     editing_preset_name: bool,
     preset_name_input: &str,
     ppm: i32,
     ppm_editing: bool,
+    file_menu: Option<&FileMenu>,
+    readout: &Readout,
 ) -> Result<()> {
     let now = Instant::now();
     // Frame limiter.
@@ -1378,17 +2109,18 @@ fn draw_ui(
         let height = frame.area().height;
 
         let editing_mode = editing || gain_editing || ppm_editing;
+        let playing = activity.starts_with("PLAY");
         let scan_setup = editing && message.starts_with("SCAN ");
-        // The status area grows to make room for prompts and on narrow terminals.
-        let status_height = if scan_setup {
-            3
-        } else if editing_mode || width < 64 {
-            2
-        } else {
-            1
-        };
+        // The expanded view only applies to the plain view. Prompts and menus need the status
+        // area and the key hints.
+        let hidden = readout.expanded
+            && !editing_mode
+            && !editing_preset_name
+            && !show_presets
+            && file_menu.is_none();
+
         // The axis and key hint rows are hidden on very small terminals.
-        let axis_height = if height >= 12 { 1 } else { 0 };
+        let axis_height = if height >= 12 && !hidden { 1 } else { 0 };
 
         // Key hints for the current input mode.
         let footer_items: Vec<&str> = if editing || ppm_editing {
@@ -1397,9 +2129,10 @@ fn draw_ui(
             vec!["LEFT/RIGHT:GAIN", "ENTER:SET", "A:AUTO", "ESC:CANCEL"]
         } else if editing_preset_name {
             vec!["ENTER:SAVE", "ESC:CANCEL"]
+        } else if file_menu.is_some() {
+            vec!["E:EDIT", "D:DEL", "ENTER:PLAY", "ESC:CLOSE"]
         } else if show_presets {
             vec![
-                "N:NEW",
                 "S:SAVE",
                 "E:EDIT",
                 "D:DEL",
@@ -1407,7 +2140,7 @@ fn draw_ui(
                 "ESC:CLOSE",
             ]
         } else {
-            vec![
+            let mut items = vec![
                 "F:FREQ",
                 "G:GAIN",
                 "M:MODE",
@@ -1415,41 +2148,165 @@ fn draw_ui(
                 "P:PRESETS",
                 "S:SAVE",
                 "R:REC",
+                if playing { "L:STOP" } else { "L:LOAD" },
                 "C:PPM",
                 "B:RATE",
+                "N:SQL",
+                "UP/DN:VOL",
                 "Q:QUIT",
-            ]
+            ];
+
+            // X sits in the middle of the list.
+            items.insert(items.len() / 2, "X:FFT");
+
+            // The threshold keys only do something while the squelch is on.
+            if readout.squelch_db.is_some() {
+                items.insert(items.len() - 1, "</>:SQL");
+            }
+
+            items
         };
 
-        // Pack whole footer hints into at most two rows.
-        let mut footer_rows = vec![String::new(), String::new()];
-        let mut footer_row = 0usize;
+        // Pack whole footer hints into as few rows as possible, at most three.
+        let footer_widths: Vec<usize> = footer_items
+            .iter()
+            .map(|item| item.chars().count())
+            .collect();
+        let max_footer_rows = if height >= 16 { 3 } else { 2 };
+        let footer_rows: Vec<String> = pack_lines(&footer_widths, width as usize, max_footer_rows)
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|index| footer_items[index])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
 
-        for item in footer_items {
-            if item.chars().count() > width as usize {
-                continue;
-            }
-
-            let candidate = if footer_rows[footer_row].is_empty() {
-                item.to_string()
-            } else {
-                format!("{} {}", footer_rows[footer_row], item)
-            };
-
-            if candidate.chars().count() <= width as usize {
-                footer_rows[footer_row] = candidate;
-            } else if footer_row == 0 {
-                footer_row = 1;
-                footer_rows[footer_row] = item.to_string();
-            }
-        }
-
-        footer_rows.retain(|line| !line.is_empty());
-
-        let footer_height = if height >= 8 {
+        let footer_height = if height >= 8 && !hidden {
             footer_rows.len() as u16
         } else {
             0
+        };
+
+        // Status area. It wraps onto up to `MAX_STATUS_LINES` lines (fewer on short terminals),
+        // so nothing has to be left out on narrow screens.
+        let max_status_lines = ((height as usize) / 3).clamp(1, MAX_STATUS_LINES);
+
+        let gain_short = if gain_label == "AUTO" {
+            "AUTO".to_string()
+        } else {
+            gain_label.replace(" dB", "dB")
+        };
+        let mode_text = mode_label(demod_mode);
+
+        let mut header: Vec<(String, Style)> = vec![
+            (
+                "RSDR".to_string(),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (
+                format!("F:{}", compact_frequency(frequency)),
+                Style::default().fg(Color::White),
+            ),
+        ];
+
+        // The activity indicator is green for playback and red for recording.
+        if !activity.is_empty() {
+            let color = if playing { Color::Green } else { Color::Red };
+            header.push((
+                activity.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        let prompt_style = Style::default().fg(Color::Yellow);
+        let input_style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        let hint_style = Style::default().fg(Color::DarkGray);
+
+        let mut status_lines: Vec<Line> = Vec::new();
+
+        if editing_mode {
+            // A prompt keeps the header on one line and shows itself below it.
+            status_lines.extend(wrap_status(header, width as usize, 1));
+
+            if editing {
+                if scan_setup {
+                    status_lines.push(Line::from(Span::styled(
+                        message,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    status_lines.push(Line::from(vec![
+                        Span::styled("> ", prompt_style),
+                        Span::styled(format!("{}_", format_frequency_input(input)), input_style),
+                    ]));
+                } else {
+                    status_lines.push(Line::from(vec![
+                        Span::styled("F>", prompt_style),
+                        Span::styled(format!("{}Hz", format_frequency_input(input)), input_style),
+                        Span::styled(" ENTER=SET ESC=CANCEL", hint_style),
+                    ]));
+                }
+            } else if ppm_editing {
+                status_lines.push(Line::from(vec![
+                    Span::styled("PPM>", prompt_style),
+                    Span::styled(format!("{input}_"), input_style),
+                    Span::styled(" ENTER=SET ESC", hint_style),
+                ]));
+            } else {
+                status_lines.push(Line::from(vec![
+                    Span::styled("G>", prompt_style),
+                    Span::styled(gain_preview, input_style),
+                    Span::styled(" </> ENTER=AUTO ESC", hint_style),
+                ]));
+            }
+
+            // An error message from the prompt goes on its own line.
+            if !scan_setup && !message.is_empty() {
+                status_lines.push(Line::from(Span::styled(
+                    message,
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        } else {
+            let white = Style::default().fg(Color::White);
+            let mut items = header;
+
+            items.push((format!("G:{gain_short}"), white));
+            items.push((format!("M:{mode_text}"), white));
+            items.push((format!("VOL:{}", (readout.volume * 100.0).round() as i32), white));
+
+            // While the squelch is on, show its threshold and the level it is comparing against.
+            // The level is green while the squelch is open.
+            if let Some(threshold) = readout.squelch_db {
+                let open = readout.signal_db >= threshold;
+                let level_color = if open { Color::Green } else { Color::DarkGray };
+
+                items.push((format!("SQL:{threshold:.0}"), white));
+                items.push((
+                    format!("SIG:{:.0}", readout.signal_db),
+                    Style::default().fg(level_color),
+                ));
+            }
+
+            items.push((format!("FPS:{target_fps}"), white));
+            items.push((format!("FFT:{fft_size}"), white));
+            items.push((format!("SR:{}", format_sample_rate(sample_rate)), white));
+            items.push((format!("PPM:{ppm}"), white));
+
+            status_lines = wrap_status(items, width as usize, max_status_lines);
+        }
+
+        let status_height = if hidden {
+            0
+        } else {
+            (status_lines.len() as u16).max(1)
         };
 
         // Vertical layout: status, spectrum, frequency axis, waterfall and key hints.
@@ -1464,153 +2321,9 @@ fn draw_ui(
             ])
             .split(frame.area());
 
-        let gain_short = if gain_label == "AUTO" {
-            "AUTO".to_string()
-        } else {
-            gain_label.replace(" dB", "dB")
-        };
-
-        let mode_text = mode_label(demod_mode);
-
-        // The status text is built as two lines. Items that do not fit on the first line move
-        // to the second; items that fit on neither are left out.
-        let mut first_line = vec![
-            Span::styled(
-                "RSDR ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("F:{}", compact_frequency(frequency)),
-                Style::default().fg(Color::White),
-            ),
-        ];
-
-        let mut second_line: Vec<Span> = Vec::new();
-
-        if recording {
-            let rec = Span::styled(
-                "REC",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            );
-            if width < 50 {
-                second_line.push(rec);
-            } else {
-                first_line.push(Span::raw(" "));
-                first_line.push(rec);
-            }
+        if status_height > 0 {
+            frame.render_widget(Paragraph::new(status_lines), areas[0]);
         }
-
-        if editing {
-            if scan_setup {
-                second_line.push(Span::styled(
-                    message,
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                second_line.push(Span::styled("F>", Style::default().fg(Color::Yellow)));
-                second_line.push(Span::styled(
-                    format!("{}Hz", format_frequency_input(input)),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                second_line.push(Span::styled(
-                    " ENTER=SET ESC=CANCEL",
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-        } else if ppm_editing {
-            second_line.push(Span::styled("PPM>", Style::default().fg(Color::Yellow)));
-            second_line.push(Span::styled(
-                format!("{input}_"),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            second_line.push(Span::styled(
-                " ENTER=SET ESC",
-                Style::default().fg(Color::DarkGray),
-            ));
-        } else if gain_editing {
-            second_line.push(Span::styled("G>", Style::default().fg(Color::Yellow)));
-            second_line.push(Span::styled(
-                gain_preview,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            second_line.push(Span::styled(
-                " </> ENTER=AUTO ESC",
-                Style::default().fg(Color::DarkGray),
-            ));
-        } else {
-            let parameters = [
-                format!("G:{}", gain_short),
-                format!("M:{}", mode_text),
-                format!("FPS:{}", target_fps),
-                format!("FFT:{}", fft_size),
-                format!("SR:{}", format_sample_rate(sample_rate)),
-                format!("PPM:{}", ppm),
-            ];
-
-            let mut first_width = 5 + compact_frequency(frequency).chars().count();
-            let mut second_width = if recording && width < 50 {
-                3usize
-            } else {
-                0usize
-            };
-
-            for parameter in parameters {
-                let item_width = parameter.chars().count() + 1;
-
-                if first_width + item_width <= width as usize {
-                    first_line.push(Span::raw(" "));
-                    first_line.push(Span::styled(parameter, Style::default().fg(Color::White)));
-                    first_width += item_width;
-                } else if second_width + item_width - 1 <= width as usize {
-                    if !second_line.is_empty() {
-                        second_line.push(Span::raw(" "));
-                    }
-                    second_line.push(Span::styled(parameter, Style::default().fg(Color::Gray)));
-                    second_width += item_width;
-                }
-            }
-        }
-
-        let mut status_lines = vec![Line::from(first_line)];
-
-        if !second_line.is_empty() {
-            status_lines.push(Line::from(second_line));
-        } else if status_height >= 2 {
-            status_lines.push(Line::from(""));
-        }
-
-        if scan_setup {
-            let input_line = Line::from(vec![
-                Span::styled("> ", Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    format!("{}_", format_frequency_input(input)),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]);
-            status_lines.push(input_line);
-        } else if editing_mode && !message.is_empty() {
-            let message_line = Line::from(Span::styled(message, Style::default().fg(Color::Red)));
-
-            if status_lines.len() < status_height as usize {
-                status_lines.push(message_line);
-            } else if status_lines.len() > 1 {
-                status_lines[1] = message_line;
-            }
-        }
-
-        frame.render_widget(Paragraph::new(status_lines), areas[0]);
 
         // Status messages are shown in the title of the spectrum box. While a prompt is open they
         // appear in the status area instead.
@@ -1653,6 +2366,58 @@ fn draw_ui(
             .block(Block::default().borders(Borders::ALL).title(" WF "));
 
         frame.render_widget(waterfall_widget, areas[3]);
+
+        // The recording list replaces the waterfall while it is open.
+        if let Some(menu) = file_menu {
+            // Keep the selected entry in view on small terminals.
+            let rows = (areas[3].height.saturating_sub(2) as usize).max(1);
+            let first = (menu.selected + 1).saturating_sub(rows);
+
+            let menu_lines: Vec<Line> = if editing_preset_name {
+                vec![
+                    Line::from(Span::styled(
+                        format!("NAME> {}_", preset_name_input),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "ENTER: SAVE   ESC: CANCEL",
+                        Style::default().fg(Color::Gray),
+                    )),
+                ]
+            } else if menu.files.is_empty() {
+                vec![Line::from("No .iq files in this folder")]
+            } else {
+                menu.files
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(rows)
+                    .map(|(index, file)| {
+                        let marker = if index == menu.selected { "> " } else { "  " };
+                        let style = if index == menu.selected {
+                            Style::default().fg(Color::Black).bg(Color::Green)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        Line::from(Span::styled(format!("{marker}{}", file.label), style))
+                    })
+                    .collect()
+            };
+
+            frame.render_widget(Clear, areas[3]);
+            frame.render_widget(
+                Paragraph::new(menu_lines).block(Block::default().borders(Borders::ALL).title(
+                    if editing_preset_name {
+                        " RECORDING NAME "
+                    } else {
+                        " LOAD IQ E:EDIT D:DEL "
+                    },
+                )),
+                areas[3],
+            );
+        }
 
         // The preset menu replaces the waterfall while it is open.
         if show_presets {
@@ -1700,7 +2465,7 @@ fn draw_ui(
                     if editing_preset_name {
                         " PRESET NAME "
                     } else {
-                        " PRESETS N:NEW E:EDIT D:DEL "
+                        " PRESETS E:EDIT D:DEL "
                     },
                 )),
                 areas[3],
@@ -1843,6 +2608,160 @@ mod tests {
     #[test]
     fn default_sample_rate_is_offered_by_the_rate_key() {
         assert!(SAMPLE_RATES.contains(&SAMPLE_RATE));
+    }
+
+    /// Text of a rendered status line.
+    fn line_text(line: &Line) -> String {
+        line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn items_fill_a_line_exactly_but_not_beyond() {
+        // 4 + 1 + 4 columns fit in 9, but not in 8.
+        assert_eq!(pack_lines(&[4, 4], 9, 3), vec![vec![0, 1]]);
+        assert_eq!(pack_lines(&[4, 4], 8, 3), vec![vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn the_space_between_items_counts_on_every_line() {
+        // The second line is 5 + 1 + 5 = 11 wide, one too many for 10 columns.
+        assert_eq!(
+            pack_lines(&[10, 5, 5], 10, 3),
+            vec![vec![0], vec![1], vec![2]]
+        );
+        assert_eq!(pack_lines(&[10, 5, 4], 10, 3), vec![vec![0], vec![1, 2]]);
+    }
+
+    #[test]
+    fn packing_stops_at_the_line_limit_and_skips_oversized_items() {
+        assert_eq!(pack_lines(&[5, 5, 5, 5], 5, 2), vec![vec![0], vec![1]]);
+        assert_eq!(pack_lines(&[3, 50, 3], 10, 2), vec![vec![0, 2]]);
+        assert!(pack_lines(&[], 10, 2).is_empty());
+    }
+
+    #[test]
+    fn status_items_wrap_onto_as_many_lines_as_needed() {
+        let style = Style::default();
+        let items = ["AAAA", "BBBB", "CCCC", "DDDD", "EEEE"]
+            .iter()
+            .map(|text| (text.to_string(), style))
+            .collect::<Vec<_>>();
+
+        let lines = wrap_status(items, 9, 5);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+
+        assert_eq!(text, vec!["AAAA BBBB", "CCCC DDDD", "EEEE"]);
+    }
+
+    #[test]
+    fn the_status_area_never_exceeds_its_line_limit() {
+        let style = Style::default();
+        let items = (0..20)
+            .map(|index| (format!("ITEM{index}"), style))
+            .collect::<Vec<_>>();
+
+        assert_eq!(wrap_status(items, 12, 4).len(), 4);
+    }
+
+    #[test]
+    fn channel_level_ignores_the_centre_spike() {
+        let mut spectrum = vec![-80.0f32; 2048];
+        // A strong DC spike, as RTL-SDR dongles show at the centre.
+        spectrum[1024] = -10.0;
+        spectrum[1025] = -30.0;
+
+        let level = channel_level(&spectrum, 1_024_000, DemodMode::Nfm);
+        assert!((level + 80.0).abs() < 0.01, "level was {level}");
+    }
+
+    #[test]
+    fn channel_level_rises_with_a_signal_in_the_channel() {
+        let quiet = vec![-80.0f32; 2048];
+        let mut busy = quiet.clone();
+        for value in &mut busy[1034..1054] {
+            *value = -40.0;
+        }
+
+        let quiet_level = channel_level(&quiet, 1_024_000, DemodMode::Nfm);
+        let busy_level = channel_level(&busy, 1_024_000, DemodMode::Nfm);
+
+        assert!(busy_level > quiet_level + 5.0);
+    }
+
+    #[test]
+    fn channel_level_ignores_signals_outside_the_channel() {
+        let mut spectrum = vec![-80.0f32; 2048];
+        // 400 bins * 500 Hz = 200 kHz away, far outside a narrow-band FM channel.
+        for value in &mut spectrum[1424..1444] {
+            *value = -20.0;
+        }
+
+        let level = channel_level(&spectrum, 1_024_000, DemodMode::Nfm);
+        assert!((level + 80.0).abs() < 0.01, "level was {level}");
+    }
+
+    #[test]
+    fn channel_level_of_a_tiny_spectrum_is_silence() {
+        assert_eq!(channel_level(&[0.0; 4], 1_024_000, DemodMode::Am), -120.0);
+    }
+
+    #[test]
+    fn recording_names_round_trip() {
+        let name = recording_filename(1_796_489_500, 100_300_000, 1_024_000);
+
+        assert_eq!(name, "recording-1796489500-100300000Hz-1024000sps.iq");
+        assert_eq!(
+            parse_recording_name(&name),
+            (Some(100_300_000), Some(1_024_000))
+        );
+    }
+
+    #[test]
+    fn older_recordings_have_no_details_in_their_name() {
+        assert_eq!(parse_recording_name("recording-1796489500.iq"), (None, None));
+        assert_eq!(parse_recording_name("capture.cu8"), (None, None));
+    }
+
+    #[test]
+    fn recording_details_can_use_underscores_and_any_extension() {
+        assert_eq!(
+            parse_recording_name("fm_98300000Hz_250000sps.cu8"),
+            (Some(98_300_000), Some(250_000))
+        );
+    }
+
+    #[test]
+    fn recording_title_drops_the_details_and_the_extension() {
+        assert_eq!(
+            recording_title("recording-1796489500-100300000Hz-1024000sps.iq"),
+            "recording-1796489500"
+        );
+        assert_eq!(recording_title("fm_98300000Hz_250000sps.cu8"), "fm");
+        assert_eq!(recording_title("capture.cu8"), "capture");
+        assert_eq!(recording_title("my-night-1.iq"), "my-night-1");
+    }
+
+    #[test]
+    fn renaming_keeps_the_details_and_the_extension() {
+        let old = "recording-1796489500-100300000Hz-1024000sps.iq";
+
+        assert_eq!(
+            renamed_recording_name(old, "airport"),
+            "airport-100300000Hz-1024000sps.iq"
+        );
+        assert_eq!(renamed_recording_name("capture.cu8", "night"), "night.cu8");
+        // The renamed file is still read the same way.
+        assert_eq!(
+            parse_recording_name(&renamed_recording_name(old, "airport")),
+            (Some(100_300_000), Some(1_024_000))
+        );
+    }
+
+    #[test]
+    fn durations_are_formatted_as_minutes_and_hours() {
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(65), "1:05");
+        assert_eq!(format_duration(3725), "1:02:05");
     }
 
     #[test]
