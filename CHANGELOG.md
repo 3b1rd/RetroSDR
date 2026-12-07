@@ -103,7 +103,7 @@ First public pre-release.
 - Raw IQ recording, and an `IqFileSource` for reading recordings from library code
 - `audio_test` example for checking audio output
 
-[Unreleased]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre3...HEAD
-[0.1.0-pre3]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre2...v0.1.0-pre3
-[0.1.0-pre2]: https://github.com/NixPokeFun/RetroSDR/compare/v0.1.0-pre1...v0.1.0-pre2
-[0.1.0-pre1]: https://github.com/NixPokeFun/RetroSDR/releases/tag/v0.1.0-pre1
+[Unreleased]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre3...HEAD
+[0.1.0-pre3]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre2...v0.1.0-pre3
+[0.1.0-pre2]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre1...v0.1.0-pre2
+[0.1.0-pre1]: https://github.com/3b1rd/RetroSDR/releases/tag/v0.1.0-pre1

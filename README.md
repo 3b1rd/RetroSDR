@@ -61,7 +61,7 @@ notes. On other systems, build from source.
 ## Build and run
 
 ```sh
-git clone https://github.com/NixPokeFun/RetroSDR.git
+git clone https://github.com/3b1rd/RetroSDR.git
 cd RetroSDR
 cargo run --release
 ```

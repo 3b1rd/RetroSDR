@@ -102,7 +102,7 @@ chmod +x retrosdr-armv7-linux-gnueabihf
 Do not compile on the device itself. Build on a PC with podman or docker and ARM emulation:
 
 ```sh
-git clone https://github.com/NixPokeFun/RetroSDR.git
+git clone https://github.com/3b1rd/RetroSDR.git
 cd RetroSDR
 scripts/build-armv7.sh
 scp dist/retrosdr-armv7-linux-gnueabihf lyra@<ip-of-picocalc>:~/retrosdr/
