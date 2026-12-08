@@ -99,19 +99,87 @@ chmod +x retrosdr-armv7-linux-gnueabihf
 
 ## 6. Building Your Own Binary
 
-Do not compile on the device itself. Build on a PC with podman or docker and ARM emulation:
+Do not compile on the device itself. Build on a PC with `scripts/build-armv7.sh`. The script
+compiles inside an Ubuntu 24.04 container that pretends to be a 32-bit ARM machine, so the binary
+matches the libraries on the PicoCalc. You do **not** need to install Rust on your PC: the script
+installs its own copy inside the container.
+
+### What you need on the PC
+
+- `podman` or `docker`. If both are installed, `podman` is used. To force one, set
+  `CONTAINER_RUNTIME=docker` or `CONTAINER_RUNTIME=podman` in front of the command.
+- ARM emulation, so the PC can run the ARM container. Docker Desktop has it built in. Otherwise
+  install it:
+  - Debian and Ubuntu: `sudo apt install -y podman qemu-user-static binfmt-support`
+  - Fedora: `sudo dnf install qemu-user-static`, then `sudo systemctl restart systemd-binfmt`
+- Several GB of free disk space and an internet connection, because the container downloads
+  Ubuntu packages, Rust and the crates RetroSDR depends on.
+
+On a 32-bit ARM machine no emulation is needed. If the emulator is missing, the script warns
+about it at the start, instead of failing later with a confusing `exec format error`.
+
+### Running it
 
 ```sh
 git clone https://github.com/3b1rd/RetroSDR.git
 cd RetroSDR
 scripts/build-armv7.sh
+```
+
+The first run takes a long time, often 10 minutes or more, because everything is compiled under
+emulation. Later runs are much faster: the Rust toolchain, the downloaded crates and the compiled
+dependencies are kept in three container volumes (`retrosdr-cargo`, `retrosdr-rustup` and
+`retrosdr-target`). To start from scratch, remove them with `podman volume rm retrosdr-cargo
+retrosdr-rustup retrosdr-target` (or `docker volume rm ...`).
+
+### What the script does
+
+1. Picks `podman` or `docker` and checks that ARM emulation is registered.
+2. Starts an `ubuntu:24.04` container for `linux/arm/v7` and mounts the repository into it.
+3. Installs the build tools, `librtlsdr2` and the ALSA headers with `apt`, and installs Rust with
+   `rustup` (minimal profile) on the first run.
+4. Copies the sources to a temporary directory inside the container, so your repository, and its
+   `Cargo.lock` in particular, are not changed.
+5. Applies a workaround for a crash that Ubuntu 24.04 causes on 32-bit ARM. That system uses a
+   64-bit `time_t`, but the Rust `libc` crate assumes a 32-bit one, so the `alsa` crate gives
+   libasound a buffer that is too small and the program crashes with a segmentation fault as soon
+   as audio starts. The script builds with the 64-bit layout and builds `alsa` from a patched
+   temporary copy. The patch is checked, and the script stops with an error if a new `alsa`
+   version no longer matches it.
+6. Runs `cargo build --release`.
+7. Checks that the binary is linked against `librtlsdr.so.2` and `libasound.so.2`, and stops if
+   not.
+8. Copies the result to `dist/` and prints the libraries it needs and the highest glibc version it
+   requires.
+
+### The result
+
+The script creates two files in the `dist/` folder of the repository:
+
+- `retrosdr-armv7-linux-gnueabihf`, the binary
+- `SHA256SUMS`, its checksum, which you can compare with `sha256sum` on the PicoCalc (and put in
+  the release notes)
+
+Copy the binary to the PicoCalc:
+
+```sh
 scp dist/retrosdr-armv7-linux-gnueabihf lyra@<ip-of-picocalc>:~/retrosdr/
 ```
 
-On Fedora, install the emulation first with `sudo dnf install qemu-user-static` and
-`sudo systemctl restart systemd-binfmt`. The script builds inside an Ubuntu 24.04 container, so the
-binary matches the libraries on the PicoCalc. It checks that the result links against
-`librtlsdr.so.2` and `libasound.so.2` and writes `dist/SHA256SUMS`.
+Then follow section 4 to run it.
+
+### If it fails
+
+- **`error: neither podman nor docker was found`:** install one of them, see above.
+- **`exec format error` or a warning about `qemu-arm`:** the ARM emulation is missing or not
+  active. Install it as described above. On Fedora, do not forget to restart `systemd-binfmt`.
+- **A download error:** check the internet connection and run the script again. The downloaded
+  parts that are already cached are not fetched twice.
+- **`Permission denied` on `dist/` after using Docker:** the script fixes the owner of `dist/` at
+  the end. If it was interrupted before that, run `sudo chown -R $USER: dist`.
+- **`error: the alsa ... source no longer matches the expected patch`:** a newer version of the
+  `alsa` crate changed the code the script patches. The workaround in the script has to be
+  updated.
 
 ---
 
