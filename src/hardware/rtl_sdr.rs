@@ -38,8 +38,8 @@ unsafe extern "C" {
 
 /// A live RTL-SDR dongle.
 ///
-/// The device handle is closed when the value is dropped. The raw pointer makes this type
-/// `!Send`, so it stays on the thread that opened it. Tuner gains are expressed in tenths of
+/// The device handle is closed when the value is dropped. The value can be moved to another
+/// thread, but it must only be used from one thread at a time. Tuner gains are expressed in tenths of
 /// a decibel, the unit used by librtlsdr.
 pub struct RtlSdrSource {
     device: *mut RtlSdrDev,
@@ -48,6 +48,11 @@ pub struct RtlSdrSource {
     // Frequency correction in parts per million, as last applied.
     ppm: i32,
 }
+
+// SAFETY: the raw device pointer is the only reason the type is not `Send` automatically.
+// librtlsdr handles are not tied to the thread that opened them, and every method needs
+// `&self` or `&mut self`, so moving the whole value to another thread leaves a single user.
+unsafe impl Send for RtlSdrSource {}
 
 impl RtlSdrSource {
     /// Returns the number of RTL-SDR devices currently attached.

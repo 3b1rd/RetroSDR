@@ -118,6 +118,11 @@ pub struct AppSettings {
     pub squelch: bool,
     /// Squelch threshold in dBFS: the audio is muted while the channel level is below it.
     pub squelch_level: f32,
+    /// `true` to level the audio of AM, DSB, USB, LSB and CW with automatic gain control.
+    pub agc: bool,
+    /// WFM de-emphasis time constant in microseconds: 50 (Europe and most of the world) or 75
+    /// (the Americas). Zero switches it off.
+    pub deemphasis_us: u32,
 }
 
 impl Default for AppSettings {
@@ -134,6 +139,8 @@ impl Default for AppSettings {
             volume: 0.15,
             squelch: false,
             squelch_level: -65.0,
+            agc: true,
+            deemphasis_us: 50,
         }
     }
 }

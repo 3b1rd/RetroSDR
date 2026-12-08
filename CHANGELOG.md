@@ -7,6 +7,46 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-pre4] - 2026-12-08
+
+### Added
+
+- A new audio chain (`dsp::AudioChain`). The IQ stream is decimated by a cascade of FIR filters
+  to a rate that fits the mode, passed through a channel filter for that mode, demodulated at the
+  low rate and resampled to the sound device with a cubic interpolating resampler. Before, the
+  demodulator ran on every sample at the full sample rate, without any channel filter, and the
+  audio was thinned by taking every N-th sample (which aliased). NFM at 2.4 MS/s needs far less
+  CPU
+- USB and LSB now reject the opposite sideband
+- A capture thread and a DSP thread (`engine::Engine`). The capture thread only reads the radio,
+  and the DSP thread records, demodulates, runs the squelch, computes the spectrum and feeds the
+  audio. Drawing the screen or a slow terminal can no longer make the radio drop samples or the
+  audio stutter. Blocks are dropped, not the radio stalled, if the DSP thread falls behind
+- The audio resampling ratio is adjusted slightly to keep the audio queue steady when the clock of
+  the sound card differs from the clock of the radio
+- WFM de-emphasis. The time constant is 50 microseconds by default and can be set to 75 (the
+  Americas) or switched off with `deemphasis_us` in `settings.toml`
+- Automatic gain control (AGC) for AM, DSB, USB, LSB and CW, so weak and strong stations come out
+  at the same loudness. FM modes do not need it. It can be switched off with `agc = false` in
+  `settings.toml`
+
+### Changed
+
+- Audio and recording now continue while a prompt is open, instead of pausing. Only the display
+  waits
+- The waterfall gets a new row for every displayed frame, so it scrolls at the target frame rate.
+  Before, it got one row for every block of samples, so its speed depended on the sample rate and
+  the FFT size
+- The squelch hold time is now measured in time (0.3 s) instead of in blocks
+- The DC blocker in the demodulator now has a corner frequency of about 20 Hz at any sample
+  rate. Before, its corner moved with the sample rate it ran at
+- `RtlSdrSource` can now be moved to another thread (`Send`)
+
+### Fixed
+
+- The DC blocker in the demodulator could end up in denormal numbers after a loud signal, which
+  made it very slow on many CPUs. Tiny values are now flushed to zero
+
 ## [0.1.0-pre3] - 2026-12-07
 
 ### Added
@@ -103,7 +143,8 @@ First public pre-release.
 - Raw IQ recording, and an `IqFileSource` for reading recordings from library code
 - `audio_test` example for checking audio output
 
-[Unreleased]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre3...HEAD
+[Unreleased]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre4...HEAD
+[0.1.0-pre4]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre3...v0.1.0-pre4
 [0.1.0-pre3]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre2...v0.1.0-pre3
 [0.1.0-pre2]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre1...v0.1.0-pre2
 [0.1.0-pre1]: https://github.com/3b1rd/RetroSDR/releases/tag/v0.1.0-pre1

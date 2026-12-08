@@ -12,6 +12,53 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+/// Capacity of the audio queue in samples: about 170 ms of audio at 48 kHz. Larger adds latency,
+/// smaller risks dropouts.
+pub const QUEUE_CAPACITY: usize = 8192;
+
+/// A cloneable handle that feeds an [`AudioOutput`] from another thread.
+///
+/// The output itself holds the audio stream, which cannot move between threads, so the signal
+/// thread gets one of these instead.
+#[derive(Clone)]
+pub struct AudioSink {
+    sender: Sender<f32>,
+    sample_rate: u32,
+}
+
+impl AudioSink {
+    /// Creates a sink that is not connected to a sound device, together with the receiving end
+    /// of its queue. Useful for tests and for processing audio without playing it.
+    pub fn detached(sample_rate: u32) -> (Self, Receiver<f32>) {
+        let (sender, receiver) = bounded::<f32>(QUEUE_CAPACITY);
+        (
+            Self {
+                sender,
+                sample_rate,
+            },
+            receiver,
+        )
+    }
+
+    /// Queues mono `samples` for playback. This never blocks; samples that do not fit are
+    /// dropped.
+    pub fn send_samples(&self, samples: &[f32]) {
+        for &sample in samples {
+            let _ = self.sender.try_send(sample.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Number of samples waiting in the queue.
+    pub fn queued(&self) -> usize {
+        self.sender.len()
+    }
+
+    /// Sample rate of the output stream in hertz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+}
+
 /// Plays mono audio on the system's default output device.
 ///
 /// Playback stops when the value is dropped.
@@ -49,8 +96,7 @@ impl AudioOutput {
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
 
-        // Room for about 170 ms of audio at 48 kHz: larger adds latency, smaller risks dropouts.
-        let (sender, receiver) = bounded::<f32>(8192);
+        let (sender, receiver) = bounded::<f32>(QUEUE_CAPACITY);
         // 150 thousandths, i.e. a volume of 0.15.
         let volume = Arc::new(AtomicU32::new(150));
 
@@ -90,6 +136,14 @@ impl AudioOutput {
         for &sample in samples {
             // A full queue means the device is not keeping up; dropping is preferable to blocking.
             let _ = self.sender.try_send(sample.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Returns a handle that queues samples into this output from another thread.
+    pub fn sink(&self) -> AudioSink {
+        AudioSink {
+            sender: self.sender.clone(),
+            sample_rate: self.sample_rate,
         }
     }
 

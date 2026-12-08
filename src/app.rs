@@ -1,29 +1,30 @@
 //! The terminal user interface: input handling, the main processing loop and rendering.
 //!
-//! The application is single-threaded. Every pass of the main loop handles at most one key
-//! press, reads one block of samples from the radio (or from a recording during playback), feeds
-//! the audio output, updates the spectrum and waterfall, and redraws the screen at the target
-//! frame rate.
+//! The signal path runs on its own threads (see [`crate::engine`]): one reads the radio or a
+//! recording, another records, demodulates and analyses the samples. This module only handles
+//! the keyboard and the screen. Every pass of the main loop handles at most one key press, takes
+//! the newest spectrum from the engine, updates the waterfall and redraws the screen at the
+//! target frame rate.
 //!
 //! Input is modal. While a prompt (frequency, gain, ppm or preset name) is open, the loop only
-//! redraws and polls the keyboard, so sampling, audio and recording pause until it closes.
+//! redraws and polls the keyboard. Audio and recording carry on in the background, because they
+//! do not depend on the screen.
 
 use crate::audio::AudioOutput;
-use crate::core::{SampleError, SampleSource};
+use crate::core::SampleError;
 use crate::core::config::{
     AppSettings, Preset, is_reserved_name, load_presets, load_settings, save_presets, save_settings,
 };
-use crate::dsp::{DemodMode, Demodulator, SpectrumAnalyzer};
+use crate::dsp::{ChainOptions, DemodMode, channel_level};
+use crate::engine::{Engine, EngineConfig, EngineEvent};
 use crate::hardware::{IqFileSource, RtlSdrSource};
-use crate::recording::IqRecorder;
 use crate::scanner::{ScanConfig, Scanner};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use num_complex::Complex32;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
@@ -37,7 +38,6 @@ use std::{
     fs,
     io::{self, Stdout},
     path::{Path, PathBuf},
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -67,17 +67,16 @@ const SQUELCH_MARGIN_DB: f32 = 6.0;
 /// Range of the squelch threshold in dBFS.
 const SQUELCH_MIN_DB: f32 = -110.0;
 const SQUELCH_MAX_DB: f32 = 0.0;
-/// If playback falls this far behind real time (for example while a prompt was open), it resumes
-/// from the current position instead of racing through the backlog.
-const PLAYBACK_MAX_LAG: Duration = Duration::from_millis(250);
+/// How long the main loop waits for a new spectrum before it checks the keyboard again.
+const FRAME_WAIT: Duration = Duration::from_millis(20);
 
 /// The terminal type used for all drawing.
 type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 /// Runs the application until the user quits.
 ///
-/// Loads the saved settings, opens the first RTL-SDR device and the default audio output, and
-/// switches the terminal to the alternate screen before running the UI loop. The terminal is
+/// Loads the saved settings, opens the first RTL-SDR device and the default audio output, starts
+/// the signal engine and switches the terminal to the alternate screen before running the UI loop. The terminal is
 /// restored when the loop ends, whether it succeeded or failed.
 pub fn run() -> Result<()> {
     let mut settings = load_settings()?;
@@ -103,6 +102,7 @@ pub fn run() -> Result<()> {
         settings.squelch_level = AppSettings::default().squelch_level;
     }
     settings.squelch_level = settings.squelch_level.clamp(SQUELCH_MIN_DB, SQUELCH_MAX_DB);
+    settings.deemphasis_us = settings.deemphasis_us.min(150);
 
     let mut source = RtlSdrSource::open(0, settings.frequency, settings.sample_rate)?;
 
@@ -122,9 +122,23 @@ pub fn run() -> Result<()> {
         }
     }
 
-    let analyzer = SpectrumAnalyzer::new(settings.fft_size)?;
     let audio = AudioOutput::new()?;
     audio.set_volume(settings.volume);
+
+    // From here on the radio belongs to the capture thread; the engine hands out the controls.
+    let engine = Engine::start(
+        source,
+        audio.sink(),
+        EngineConfig {
+            mode: parse_mode(&settings.mode).unwrap_or(DemodMode::Am),
+            fft_size: settings.fft_size,
+            squelch_db: settings.squelch.then_some(settings.squelch_level),
+            options: ChainOptions {
+                agc: settings.agc,
+                deemphasis_us: settings.deemphasis_us as f32,
+            },
+        },
+    )?;
 
     // Raw mode delivers key presses immediately; the alternate screen leaves the user's
     // terminal contents untouched.
@@ -137,7 +151,7 @@ pub fn run() -> Result<()> {
 
     // Restore the terminal before returning, even if the UI loop failed, and then pass on its
     // result.
-    let result = run_ui(&mut terminal, source, analyzer, audio, settings);
+    let result = run_ui(&mut terminal, engine, audio, settings);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -148,17 +162,12 @@ pub fn run() -> Result<()> {
 
 /// A recording that is being played back instead of the live radio.
 struct Playback {
-    source: IqFileSource,
     /// Frequency shown on screen, in hertz. Recordings carry no header, so it comes from the file
     /// name or, failing that, from the radio's current tuning.
     frequency: u32,
     /// Sample rate of the recording in samples per second.
     sample_rate: u32,
     total_samples: u64,
-    played: u64,
-    // Real-time pacing: `anchor_samples` samples had been played at `anchor_time`.
-    anchor_time: Instant,
-    anchor_samples: u64,
 }
 
 /// One entry in the list of recordings.
@@ -254,21 +263,15 @@ impl FpsCounter {
 /// user quits.
 fn run_ui(
     terminal: &mut AppTerminal,
-    mut source: RtlSdrSource,
-    mut analyzer: SpectrumAnalyzer,
+    mut engine: Engine,
     audio: AudioOutput,
     mut settings: AppSettings,
 ) -> Result<()> {
     // Signal processing and display state.
     let mut fft_size = settings.fft_size;
-    let mut samples = vec![Complex32::new(0.0, 0.0); fft_size];
     let mut waterfall: VecDeque<Vec<f32>> = VecDeque::new();
     let mut spectrum = vec![-100.0; fft_size];
     let mut demod_mode = parse_mode(&settings.mode).unwrap_or(DemodMode::Am);
-    let mut demodulator = Demodulator::new(demod_mode, source.sample_rate());
-    let mut resample_phase = 0_u64;
-    let mut audio_filter = 0.0_f32;
-    let mut audio_samples = Vec::with_capacity(256);
     let mut fps_counter = FpsCounter::new();
     let mut target_fps = settings.target_fps;
     let mut next_frame = Instant::now();
@@ -288,7 +291,7 @@ fn run_ui(
     let mut scan_setup_stage = 0u8;
     let mut scan_start_hz: Option<u32> = None;
     let mut editing_gain = false;
-    let mut gain_values = source.supported_gains()?;
+    let mut gain_values = engine.supported_gains()?;
     let mut gain_index = gain_values
         .iter()
         .position(|gain| *gain == settings.gain)
@@ -296,15 +299,17 @@ fn run_ui(
     let mut gain_manual = settings.gain_manual;
     let mut current_gain = if gain_manual { settings.gain } else { 0i32 };
 
-    let mut recorder: Option<IqRecorder> = None;
-    // Volume and squelch. The squelch measures the level of the channel around the centre
+    let mut recording = false;
+    // Volume and squelch. The engine measures the level of the channel around the centre
     // frequency and mutes the audio below the threshold, with a short hold time.
     let mut volume = settings.volume;
     let mut squelch_enabled = settings.squelch;
     let mut squelch_level = settings.squelch_level;
     let mut signal_level = -120.0f32;
-    let mut squelch_hold = 0u32;
-    let mut squelch_gate = if squelch_enabled { 0.0f32 } else { 1.0f32 };
+    // What the engine was last told, so that it is only told again when something changes.
+    let mut sent_mode = demod_mode;
+    let mut sent_fft_size = fft_size;
+    let mut sent_squelch = squelch_enabled.then_some(squelch_level);
     // Space hides the status line, axis and key hints and gives their rows to the plots.
     let mut expanded = false;
     let mut settings_sync = SettingsSync {
@@ -316,9 +321,6 @@ fn run_ui(
     let mut was_playing = false;
     let mut file_menu: Option<FileMenu> = None;
     let mut scanner: Option<Scanner> = None;
-    // Set after every retune. The next block may still contain samples taken before the tuner
-    // settled, so it is discarded.
-    let mut scan_discard_block = false;
 
     // Preset list and the state of its menu.
     let mut presets = load_presets()?;
@@ -340,38 +342,46 @@ fn run_ui(
             squelch: squelch_enabled,
             squelch_level,
         };
-        sync_settings(&mut settings, &source, &live, &mut settings_sync, false)?;
+        sync_settings(&mut settings, &engine, &live, &mut settings_sync, false)?;
+
+        // Things that happened on the engine threads.
+        for event in engine.take_events() {
+            match event {
+                EngineEvent::Fatal(error) => return Err(anyhow!(error)),
+                EngineEvent::PlaybackFinished => {
+                    playback = None;
+                    message = "Playback finished".into();
+                }
+                EngineEvent::RecordingFailed(error) => {
+                    recording = false;
+                    message = error;
+                }
+            }
+        }
 
         // What the display and the signal path currently show: the recording during playback,
         // otherwise the radio.
         let playing = playback.is_some();
         let view_frequency = playback
             .as_ref()
-            .map_or(source.center_frequency(), |play| play.frequency);
+            .map_or(engine.center_frequency(), |play| play.frequency);
         let view_rate = playback
             .as_ref()
-            .map_or(source.sample_rate(), |play| play.sample_rate);
+            .map_or(engine.sample_rate(), |play| play.sample_rate);
 
-        // Switching between the radio and a recording starts the signal path from a clean state.
+        // Switching between the radio and a recording clears the display. The engine restarts
+        // its own signal path by itself.
         if playing != was_playing {
             was_playing = playing;
-            demodulator = Demodulator::new(demod_mode, view_rate);
-            audio_filter = 0.0;
-            resample_phase = 0;
             spectrum.fill(-100.0);
             waterfall.clear();
-
-            if !playing {
-                // The radio was not read during playback, so drop what piled up meanwhile.
-                source.flush_buffer();
-            }
         }
 
         // Status indicator: playback position, or recording.
-        let activity = match (&playback, recorder.is_some()) {
+        let activity = match (&playback, recording) {
             (Some(play), _) => format!(
                 "PLAY {}/{}",
-                format_duration(play.played / u64::from(play.sample_rate)),
+                format_duration(engine.played_samples() / u64::from(play.sample_rate)),
                 format_duration(play.total_samples / u64::from(play.sample_rate)),
             ),
             (None, true) => "REC".to_string(),
@@ -416,7 +426,7 @@ fn run_ui(
                 &activity,
                 true,
                 &preset_name_input,
-                source.freq_correction(),
+                engine.freq_correction(),
                 false,
                 file_menu.as_ref(),
                 &readout,
@@ -545,7 +555,7 @@ fn run_ui(
                 &activity,
                 editing_preset_name,
                 &preset_name_input,
-                source.freq_correction(),
+                engine.freq_correction(),
                 false,
                 None,
                 &readout,
@@ -569,7 +579,7 @@ fn run_ui(
                             }
                             KeyCode::Enter => {
                                 if let Some(&gain) = gain_values.get(gain_index) {
-                                    match source.set_manual_gain(gain) {
+                                    match engine.set_manual_gain(gain) {
                                         Ok(()) => {
                                             current_gain = gain;
                                             gain_manual = true;
@@ -581,7 +591,7 @@ fn run_ui(
                                 }
                             }
                             KeyCode::Char('a') | KeyCode::Char('A') => {
-                                match source.set_auto_gain() {
+                                match engine.set_auto_gain() {
                                     Ok(()) => {
                                         gain_manual = false;
                                         editing_gain = false;
@@ -629,7 +639,7 @@ fn run_ui(
                 &activity,
                 editing_preset_name,
                 &preset_name_input,
-                source.freq_correction(),
+                engine.freq_correction(),
                 false,
                 None,
                 &readout,
@@ -680,11 +690,10 @@ fn run_ui(
 
                                             match Scanner::new(config) {
                                                 Ok(mut new_scanner) => {
-                                                    match source.set_center_frequency(start_hz) {
+                                                    match engine.set_center_frequency(start_hz) {
                                                         Ok(()) => {
                                                             new_scanner.start();
                                                             scanner = Some(new_scanner);
-                                                            scan_discard_block = true;
                                                             scan_setup_stage = 0;
                                                             scan_start_hz = None;
                                                             editing_frequency = false;
@@ -706,7 +715,7 @@ fn run_ui(
                                             }
                                         }
                                     } else {
-                                        match source.set_center_frequency(frequency) {
+                                        match engine.set_center_frequency(frequency) {
                                             Ok(()) => {
                                                 editing_frequency = false;
                                                 frequency_input.clear();
@@ -762,7 +771,7 @@ fn run_ui(
                 &activity,
                 editing_preset_name,
                 &preset_name_input,
-                source.freq_correction(),
+                engine.freq_correction(),
                 true,
                 None,
                 &readout,
@@ -788,7 +797,7 @@ fn run_ui(
                             }
                             KeyCode::Enter => match ppm_input.parse::<i32>() {
                                 Ok(value) if (-999..=999).contains(&value) => {
-                                    match source.set_freq_correction(value) {
+                                    match engine.set_freq_correction(value) {
                                         Ok(()) => {
                                             editing_ppm = false;
                                             ppm_input.clear();
@@ -859,7 +868,7 @@ fn run_ui(
                                     )
                                 });
 
-                            if recorder.is_some() {
+                            if recording {
                                 message = "Stop recording first".into();
                                 file_menu = None;
                             } else if let Some((path, file_frequency, file_rate, total_samples)) =
@@ -869,22 +878,18 @@ fn run_ui(
                                 // default rate and the radio's current frequency.
                                 let rate = file_rate.unwrap_or(SAMPLE_RATE);
                                 let frequency =
-                                    file_frequency.unwrap_or(source.center_frequency());
+                                    file_frequency.unwrap_or(engine.center_frequency());
 
                                 match IqFileSource::open(&path, rate) {
                                     Ok(opened) => {
                                         // A scan would retune the radio, which playback ignores.
                                         scanner = None;
-                                        scan_discard_block = false;
 
+                                        engine.start_playback(opened);
                                         playback = Some(Playback {
-                                            source: opened,
                                             frequency,
                                             sample_rate: rate,
                                             total_samples,
-                                            played: 0,
-                                            anchor_time: Instant::now(),
-                                            anchor_samples: 0,
                                         });
                                         file_menu = None;
                                         message.clear();
@@ -898,7 +903,7 @@ fn run_ui(
                         // E: rename the selected recording. Its frequency and sample rate stay in the
                         // file name, because playback needs them.
                         KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('d') | KeyCode::Char('D')
-                            if file_menu.is_some() && recorder.is_some() =>
+                            if file_menu.is_some() && recording =>
                         {
                             // The file being recorded is in the list, so it must stay as it is.
                             message = "Stop recording first".into();
@@ -953,6 +958,7 @@ fn run_ui(
                         KeyCode::Char('l') | KeyCode::Char('L') if !show_presets => {
                             if playback.is_some() {
                                 playback = None;
+                                engine.stop_playback();
                                 message = "Playback stopped".into();
                                 continue;
                             }
@@ -980,7 +986,7 @@ fn run_ui(
                         KeyCode::Char('s') | KeyCode::Char('S') if show_presets => {
                             presets.push(capture_preset(
                                 next_preset_name(&presets),
-                                &source,
+                                &engine,
                                 demod_mode,
                                 fft_size,
                                 target_fps,
@@ -1026,30 +1032,25 @@ fn run_ui(
                         }
                         KeyCode::Enter if show_presets => {
                             if let Some(preset) = presets.get(preset_selected).cloned() {
-                                gain_values = source.supported_gains()?;
-                                let previous_rate = source.sample_rate();
+                                gain_values = engine.supported_gains()?;
+                                let previous_rate = engine.sample_rate();
 
                                 match resolve_preset(&preset, &gain_values) {
                                     Err(error) => message = error,
                                     Ok(plan)
-                                        if recorder.is_some()
+                                        if recording
                                             && plan.sample_rate != previous_rate =>
                                     {
                                         message = "Stop recording first".into();
                                     }
-                                    Ok(plan) => match tune_radio(&mut source, &preset, &plan) {
+                                    Ok(plan) => match tune_radio(&mut engine, &preset, &plan) {
                                         Err(error) => message = error.to_string(),
                                         Ok(()) => {
                                             // A running scan would retune the radio again on its
                                             // next step, undoing the preset.
                                             scanner = None;
-                                            scan_discard_block = false;
 
                                             demod_mode = plan.mode;
-                                            demodulator =
-                                                Demodulator::new(plan.mode, source.sample_rate());
-                                            audio_filter = 0.0;
-                                            resample_phase = 0;
                                             if plan.sample_rate != previous_rate {
                                                 // librtlsdr may print to stderr on a rate change.
                                                 terminal.clear()?;
@@ -1069,11 +1070,7 @@ fn run_ui(
                                             target_fps = plan.target_fps;
                                             next_frame = Instant::now();
 
-                                            if plan.fft_size != fft_size {
-                                                fft_size = plan.fft_size;
-                                                analyzer = SpectrumAnalyzer::new(fft_size)?;
-                                                samples = vec![Complex32::new(0.0, 0.0); fft_size];
-                                            }
+                                            fft_size = plan.fft_size;
                                             spectrum = vec![-100.0; fft_size];
                                             waterfall.clear();
 
@@ -1095,7 +1092,6 @@ fn run_ui(
                                     scanner.as_ref().map(|scan| scan.found().len()).unwrap_or(0);
 
                                 scanner = None;
-                                scan_discard_block = false;
                                 message = format!("SCAN STOPPED: {found} hits");
                             } else {
                                 scan_setup_stage = 1;
@@ -1114,8 +1110,6 @@ fn run_ui(
                                 signal_level = channel_level(&spectrum, view_rate, demod_mode);
                                 squelch_level = (signal_level + SQUELCH_MARGIN_DB)
                                     .clamp(SQUELCH_MIN_DB, SQUELCH_MAX_DB);
-                                squelch_hold = 0;
-                                squelch_gate = 0.0;
                                 message = format!("Squelch {squelch_level:.0} dB");
                             } else {
                                 message = "Squelch off".into();
@@ -1152,7 +1146,7 @@ fn run_ui(
                         KeyCode::Char('s') | KeyCode::Char('S') if !show_presets => {
                             presets.push(capture_preset(
                                 next_preset_name(&presets),
-                                &source,
+                                &engine,
                                 demod_mode,
                                 fft_size,
                                 target_fps,
@@ -1166,11 +1160,12 @@ fn run_ui(
                         }
                         // R: start or stop recording raw IQ samples, see `recording_filename`.
                         KeyCode::Char('r') | KeyCode::Char('R') => {
-                            if let Some(active) = recorder.take() {
-                                let count = active.samples_written();
-                                match active.finish() {
-                                    Ok(()) => message = format!("Recording saved: {count} samples"),
-                                    Err(error) => message = error.to_string(),
+                            if recording {
+                                recording = false;
+
+                                match engine.stop_recording() {
+                                    Ok(count) => message = format!("Recording saved: {count} samples"),
+                                    Err(error) => message = error,
                                 }
                             } else {
                                 let stamp = SystemTime::now()
@@ -1179,12 +1174,12 @@ fn run_ui(
                                     .as_secs();
                                 let filename = recording_filename(
                                     stamp,
-                                    source.center_frequency(),
-                                    source.sample_rate(),
+                                    engine.center_frequency(),
+                                    engine.sample_rate(),
                                 );
-                                match IqRecorder::create(&filename) {
-                                    Ok(new_recorder) => {
-                                        recorder = Some(new_recorder);
+                                match engine.start_recording(&filename) {
+                                    Ok(()) => {
+                                        recording = true;
                                         message = format!("REC: {filename}");
                                     }
                                     Err(error) => message = error.to_string(),
@@ -1200,7 +1195,7 @@ fn run_ui(
                         }
                         // G: choose the tuner gain.
                         KeyCode::Char('g') | KeyCode::Char('G') => {
-                            gain_values = source.supported_gains()?;
+                            gain_values = engine.supported_gains()?;
                             if !gain_values.is_empty() {
                                 gain_index = gain_values.len() / 2;
                                 editing_gain = true;
@@ -1228,22 +1223,16 @@ fn run_ui(
                         }
                         // B: cycle through the supported sample rates.
                         KeyCode::Char('b') | KeyCode::Char('B') => {
-                            if recorder.is_some() {
+                            if recording {
                                 // A recording has no header, so its sample rate must not change.
                                 message = "Stop recording first".into();
                             } else {
-                                let next = next_sample_rate(source.sample_rate());
+                                let next = next_sample_rate(engine.sample_rate());
 
-                                match source.set_sample_rate(next) {
+                                match engine.set_sample_rate(next) {
                                     Ok(()) => {
-                                        demodulator = Demodulator::new(demod_mode, next);
-                                        audio_filter = 0.0;
-                                        resample_phase = 0;
                                         spectrum.fill(-100.0);
                                         waterfall.clear();
-                                        if scanner.is_some() {
-                                            scan_discard_block = true;
-                                        }
                                         // librtlsdr may print the exact rate to stderr, which
                                         // would be left on screen. Repaint everything.
                                         terminal.clear()?;
@@ -1262,8 +1251,6 @@ fn run_ui(
                                 _ => 2048,
                             };
 
-                            analyzer = SpectrumAnalyzer::new(fft_size)?;
-                            samples = vec![Complex32::new(0.0, 0.0); fft_size];
                             spectrum = vec![-100.0; fft_size];
                             waterfall.clear();
                             message.clear();
@@ -1285,7 +1272,6 @@ fn run_ui(
                                 DemodMode::Dsb => DemodMode::Raw,
                                 DemodMode::Raw => DemodMode::Am,
                             };
-                            demodulator.set_mode(demod_mode);
                             message.clear();
                         }
                         _ => {}
@@ -1294,105 +1280,34 @@ fn run_ui(
             }
         }
 
-        // Playback reads the recording at real-time speed. The radio read blocks until a full
-        // block has arrived, which paces the loop.
-        let count = if let Some(play) = playback.as_mut() {
-            let due = play.anchor_time
-                + Duration::from_secs_f64(
-                    (play.played - play.anchor_samples) as f64 / f64::from(play.sample_rate),
-                );
-            let now = Instant::now();
+        // Pass changed settings on to the engine.
+        if demod_mode != sent_mode {
+            engine.set_mode(demod_mode);
+            sent_mode = demod_mode;
+        }
+        if fft_size != sent_fft_size {
+            engine.set_fft_size(fft_size);
+            sent_fft_size = fft_size;
+        }
+        let wanted_squelch = squelch_enabled.then_some(squelch_level);
+        if wanted_squelch != sent_squelch {
+            engine.set_squelch(wanted_squelch);
+            sent_squelch = wanted_squelch;
+        }
+        engine.set_scanning(scanner.is_some());
 
-            if due > now {
-                thread::sleep(due - now);
-            } else if now - due > PLAYBACK_MAX_LAG {
-                // The loop was held up, for example by a prompt. Carry on from here.
-                play.anchor_time = now;
-                play.anchor_samples = play.played;
-            }
-
-            let read = play.source.read_samples(&mut samples)?;
-            play.played += read as u64;
-            read
-        } else {
-            source.read_samples(&mut samples)?
+        // Wait for the newest spectrum. The engine threads do the reading, recording, audio and
+        // FFT, so this is the only thing that paces the loop. Without a spectrum in time the loop
+        // just goes round to check the keyboard.
+        let Some(frame) = engine.next_frame(FRAME_WAIT) else {
+            continue;
         };
 
-        if count == 0 {
-            // An empty read at the end of a recording means playback is over.
-            if playback.is_some() {
-                playback = None;
-                message = "Playback finished".into();
-            }
-            continue;
+        if squelch_enabled {
+            signal_level = frame.signal_db;
         }
 
         let scanning = scanner.is_some();
-
-        // After a retune the next block may still hold samples from the previous frequency.
-        if scanning && scan_discard_block {
-            scan_discard_block = false;
-            continue;
-        }
-
-        // Record the raw samples as received, before any demodulation. Recording is skipped
-        // during a scan, because the frequency keeps changing.
-        if !scanning {
-            if let Some(active) = recorder.as_mut() {
-                active.write_samples(&samples[..count])?;
-            }
-        }
-
-        // Spectrum of this block, computed once and used for the display and for the squelch.
-        // During a scan it is only needed here while the squelch is on, because a scan
-        // otherwise analyses one block per frame.
-        let mut block_spectrum: Option<Vec<f32>> = None;
-        if count == fft_size && (!scanning || squelch_enabled) {
-            block_spectrum = Some(analyzer.process(&samples)?);
-        }
-
-        // Squelch: the audio is muted unless the channel level reaches the threshold. The gate
-        // stays open for a short hold time after the level drops, so pauses in speech do not
-        // chop up the audio.
-        if squelch_enabled {
-            if let Some(block) = block_spectrum.as_deref() {
-                signal_level = channel_level(block, view_rate, demod_mode);
-                let hold_blocks = ((u64::from(view_rate) * 3 / 10) / fft_size as u64).max(1) as u32;
-
-                if signal_level >= squelch_level {
-                    squelch_hold = hold_blocks;
-                } else {
-                    squelch_hold = squelch_hold.saturating_sub(1);
-                }
-            }
-        }
-        let squelch_open = !squelch_enabled || squelch_hold > 0;
-
-        // Demodulate, low-pass filter, then resample for the audio device. This also runs
-        // during a scan, so each frequency is heard in the selected mode while the scanner
-        // dwells on it.
-        let demodulated = demodulator.process(&samples[..count]);
-        let input_rate = u64::from(view_rate);
-        let output_rate = audio.sample_rate() as u64;
-
-        for value in demodulated {
-            // Simple anti-alias low-pass filter for the first audio version.
-            audio_filter += 0.03 * (value - audio_filter);
-            // Nearest-sample resampling: emit one output sample each time the accumulated phase
-            // reaches the input rate.
-            resample_phase += output_rate;
-            if resample_phase >= input_rate {
-                resample_phase -= input_rate;
-                // Fade the squelch gate over a couple of milliseconds. Switching it abruptly
-                // would click.
-                let gate_target = if squelch_open { 1.0 } else { 0.0 };
-                squelch_gate += 0.01 * (gate_target - squelch_gate);
-                audio_samples.push(audio_filter * 2.0 * squelch_gate);
-            }
-        }
-
-        audio.send_samples(&audio_samples);
-        audio_samples.clear();
 
         // Scan mode: one frequency is measured per display frame.
         if scanning {
@@ -1401,14 +1316,7 @@ fn run_ui(
                 continue;
             }
 
-            if count != fft_size {
-                continue;
-            }
-
-            spectrum = match block_spectrum.take() {
-                Some(block) => block,
-                None => analyzer.process(&samples[..count])?,
-            };
+            spectrum = frame.spectrum;
 
             // Each measured frequency becomes a new waterfall row.
             waterfall.push_back(spectrum.clone());
@@ -1464,7 +1372,7 @@ fn run_ui(
                 &activity,
                 editing_preset_name,
                 &preset_name_input,
-                source.freq_correction(),
+                engine.freq_correction(),
                 false,
                 file_menu.as_ref(),
                 &readout,
@@ -1477,19 +1385,15 @@ fn run_ui(
             };
 
             if let Some(frequency) = next_frequency {
-                match source.set_center_frequency(frequency) {
+                match engine.set_center_frequency(frequency) {
                     Ok(()) => {
-                        scan_discard_block = true;
-                        // Start the new frequency from a clean state, so the last sample of the
-                        // previous one does not produce a click, and so the squelch decides
-                        // afresh.
-                        demodulator.reset();
-                        squelch_hold = 0;
+                        // The engine starts the new frequency from a clean state, so the last
+                        // sample of the previous one does not produce a click and the squelch
+                        // decides afresh.
                         message = format!("SCAN {:.2} MHz", frequency as f64 / 1_000_000.0);
                     }
                     Err(error) => {
                         scanner = None;
-                        scan_discard_block = false;
                         message = error.to_string();
                     }
                 }
@@ -1497,16 +1401,16 @@ fn run_ui(
                 let found = scanner.as_ref().map(|scan| scan.found().len()).unwrap_or(0);
 
                 scanner = None;
-                scan_discard_block = false;
                 message = format!("SCAN DONE: {found} hits");
             }
 
             continue;
         }
 
-        // Update the spectrum and waterfall only from complete blocks.
-        if let Some(block) = block_spectrum.take() {
-            spectrum = block;
+        // Every spectrum updates the plot, but the waterfall only gets a new row when a frame is
+        // due, so it scrolls at the target frame rate.
+        spectrum = frame.spectrum;
+        if Instant::now() >= next_frame {
             waterfall.push_back(spectrum.clone());
 
             if waterfall.len() > WATERFALL_ROWS {
@@ -1542,7 +1446,7 @@ fn run_ui(
             &activity,
             editing_preset_name,
             &preset_name_input,
-            source.freq_correction(),
+            engine.freq_correction(),
             false,
             file_menu.as_ref(),
             &readout,
@@ -1560,10 +1464,10 @@ fn run_ui(
         squelch: squelch_enabled,
         squelch_level,
     };
-    sync_settings(&mut settings, &source, &live, &mut settings_sync, true)?;
+    sync_settings(&mut settings, &engine, &live, &mut settings_sync, true)?;
 
-    if let Some(active) = recorder.take() {
-        active.finish()?;
+    if recording {
+        engine.stop_recording().map_err(|error| anyhow!(error))?;
     }
 
     Ok(())
@@ -1575,17 +1479,17 @@ fn run_ui(
 /// pass of the main loop or on every step of a scan. `force` writes pending changes immediately.
 fn sync_settings(
     settings: &mut AppSettings,
-    source: &RtlSdrSource,
+    engine: &Engine,
     live: &LiveState,
     sync: &mut SettingsSync,
     force: bool,
 ) -> Result<()> {
-    let changed = settings.frequency != source.center_frequency()
+    let changed = settings.frequency != engine.center_frequency()
         || settings.mode != mode_label(live.mode)
         || settings.fft_size != live.fft_size
         || settings.target_fps != live.target_fps
-        || settings.sample_rate != source.sample_rate()
-        || settings.ppm != source.freq_correction()
+        || settings.sample_rate != engine.sample_rate()
+        || settings.ppm != engine.freq_correction()
         || settings.gain_manual != live.gain_manual
         || (live.gain_manual && settings.gain != live.gain)
         || settings.volume != live.volume
@@ -1593,12 +1497,12 @@ fn sync_settings(
         || settings.squelch_level != live.squelch_level;
 
     if changed {
-        settings.frequency = source.center_frequency();
+        settings.frequency = engine.center_frequency();
         settings.mode = mode_label(live.mode).to_string();
         settings.fft_size = live.fft_size;
         settings.target_fps = live.target_fps;
-        settings.sample_rate = source.sample_rate();
-        settings.ppm = source.freq_correction();
+        settings.sample_rate = engine.sample_rate();
+        settings.ppm = engine.freq_correction();
         settings.gain_manual = live.gain_manual;
         if live.gain_manual {
             settings.gain = live.gain;
@@ -1621,7 +1525,7 @@ fn sync_settings(
 /// Captures the complete current receiver setup as a preset called `name`.
 fn capture_preset(
     name: String,
-    source: &RtlSdrSource,
+    engine: &Engine,
     mode: DemodMode,
     fft_size: usize,
     target_fps: u32,
@@ -1630,11 +1534,11 @@ fn capture_preset(
 ) -> Preset {
     Preset {
         name,
-        frequency: source.center_frequency(),
+        frequency: engine.center_frequency(),
         mode: mode_label(mode).to_string(),
         fft_size,
         target_fps,
-        sample_rate: source.sample_rate(),
+        sample_rate: engine.sample_rate(),
         gain_manual,
         gain,
         builtin: false,
@@ -1700,20 +1604,20 @@ fn resolve_preset(preset: &Preset, supported_gains: &[i32]) -> Result<ResolvedPr
 
 /// Applies the preset's sample rate, frequency and gain setting to the radio.
 fn tune_radio(
-    source: &mut RtlSdrSource,
+    engine: &mut Engine,
     preset: &Preset,
     resolved: &ResolvedPreset,
 ) -> Result<(), SampleError> {
-    if resolved.sample_rate != source.sample_rate() {
-        source.set_sample_rate(resolved.sample_rate)?;
+    if resolved.sample_rate != engine.sample_rate() {
+        engine.set_sample_rate(resolved.sample_rate)?;
     }
 
-    source.set_center_frequency(preset.frequency)?;
+    engine.set_center_frequency(preset.frequency)?;
 
     if resolved.gain_manual {
-        source.set_manual_gain(resolved.gain)
+        engine.set_manual_gain(resolved.gain)
     } else {
-        source.set_auto_gain()
+        engine.set_auto_gain()
     }
 }
 
@@ -1784,55 +1688,6 @@ fn wrap_status(items: Vec<(String, Style)>, width: usize, max_lines: usize) -> V
             Line::from(spans)
         })
         .collect()
-}
-
-/// Average level, in dBFS, of the spectrum bins that make up the channel around the centre.
-///
-/// The width of the channel depends on the mode. The bins right at the centre are left out,
-/// because RTL-SDR dongles show a constant spike there (the DC offset) that would keep the
-/// squelch open. Averaging, rather than taking the peak, also keeps single narrow spurs from
-/// opening it.
-fn channel_level(spectrum: &[f32], sample_rate: u32, mode: DemodMode) -> f32 {
-    const SILENCE: f32 = -120.0;
-
-    let size = spectrum.len();
-    if size < 16 {
-        return SILENCE;
-    }
-
-    let half_width_hz = match mode {
-        DemodMode::Wfm => 100_000.0,
-        DemodMode::Nfm => 8_000.0,
-        DemodMode::Am | DemodMode::Raw => 6_000.0,
-        DemodMode::Usb | DemodMode::Lsb | DemodMode::Dsb => 3_000.0,
-        DemodMode::Cw => 1_000.0,
-    };
-
-    let centre = size / 2;
-    let bin_width = sample_rate as f32 / size as f32;
-    let half_bins = ((half_width_hz / bin_width).ceil() as usize).clamp(3, centre - 1);
-
-    let first = centre - half_bins;
-    let last = (centre + half_bins).min(size - 1);
-
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-
-    for (index, value) in spectrum.iter().enumerate().take(last + 1).skip(first) {
-        // Skip the centre bin and its two neighbours.
-        if index.abs_diff(centre) <= 1 {
-            continue;
-        }
-
-        sum += *value;
-        count += 1;
-    }
-
-    if count == 0 {
-        SILENCE
-    } else {
-        sum / count as f32
-    }
 }
 
 /// File name for a new recording. The centre frequency and sample rate go into the name because
@@ -2661,48 +2516,6 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(wrap_status(items, 12, 4).len(), 4);
-    }
-
-    #[test]
-    fn channel_level_ignores_the_centre_spike() {
-        let mut spectrum = vec![-80.0f32; 2048];
-        // A strong DC spike, as RTL-SDR dongles show at the centre.
-        spectrum[1024] = -10.0;
-        spectrum[1025] = -30.0;
-
-        let level = channel_level(&spectrum, 1_024_000, DemodMode::Nfm);
-        assert!((level + 80.0).abs() < 0.01, "level was {level}");
-    }
-
-    #[test]
-    fn channel_level_rises_with_a_signal_in_the_channel() {
-        let quiet = vec![-80.0f32; 2048];
-        let mut busy = quiet.clone();
-        for value in &mut busy[1034..1054] {
-            *value = -40.0;
-        }
-
-        let quiet_level = channel_level(&quiet, 1_024_000, DemodMode::Nfm);
-        let busy_level = channel_level(&busy, 1_024_000, DemodMode::Nfm);
-
-        assert!(busy_level > quiet_level + 5.0);
-    }
-
-    #[test]
-    fn channel_level_ignores_signals_outside_the_channel() {
-        let mut spectrum = vec![-80.0f32; 2048];
-        // 400 bins * 500 Hz = 200 kHz away, far outside a narrow-band FM channel.
-        for value in &mut spectrum[1424..1444] {
-            *value = -20.0;
-        }
-
-        let level = channel_level(&spectrum, 1_024_000, DemodMode::Nfm);
-        assert!((level + 80.0).abs() < 0.01, "level was {level}");
-    }
-
-    #[test]
-    fn channel_level_of_a_tiny_spectrum_is_silence() {
-        assert_eq!(channel_level(&[0.0; 4], 1_024_000, DemodMode::Am), -120.0);
     }
 
     #[test]

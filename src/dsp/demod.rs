@@ -25,13 +25,17 @@ pub enum DemodMode {
 /// Turns complex baseband samples into a mono demodulated signal.
 ///
 /// Processing happens at the input sample rate: the demodulator does not filter or decimate.
-/// The caller is responsible for band-limiting and resampling the result for audio output.
+/// The caller is responsible for band-limiting and resampling the result for audio output, which
+/// [`AudioChain`](crate::dsp::AudioChain) does. Used on its own, the sideband modes are the
+/// simplified versions described on [`DemodMode`]; the chain selects the sideband itself.
 /// The demodulator is stateful, so feed it consecutive blocks of one continuous stream.
 pub struct Demodulator {
     mode: DemodMode,
     sample_rate: f32,
     // Last input sample, used by the FM discriminator.
     previous_sample: Option<Complex32>,
+    // DC blocker pole, chosen so the corner frequency is about 20 Hz at any sample rate.
+    dc_pole: f32,
     // DC blocker state: previous input and output values.
     previous_input: f32,
     previous_output: f32,
@@ -46,6 +50,7 @@ impl Demodulator {
             mode,
             sample_rate: sample_rate as f32,
             previous_sample: None,
+            dc_pole: (1.0 - 2.0 * PI * 20.0 / sample_rate.max(1) as f32).clamp(0.9, 0.99999),
             previous_input: 0.0,
             previous_output: 0.0,
             bfo_phase: 0.0,
@@ -152,12 +157,16 @@ impl Demodulator {
         mixed.re
     }
 
-    /// First-order DC blocker: `y[n] = x[n] - x[n-1] + 0.995 * y[n-1]`.
+    /// First-order DC blocker: `y[n] = x[n] - x[n-1] + pole * y[n-1]`.
     ///
-    /// The corner frequency scales with the rate the filter runs at, roughly
-    /// `(1 - 0.995) * sample_rate / (2 * pi)`.
+    /// The pole is derived from the sample rate, so the corner frequency is about 20 Hz whatever
+    /// the rate. Tiny outputs are flushed to zero: after a loud signal the state decays towards
+    /// zero and would otherwise end up in denormal numbers, which are very slow on many CPUs.
     fn remove_dc(&mut self, input: f32) -> f32 {
-        let output = input - self.previous_input + 0.995 * self.previous_output;
+        let mut output = input - self.previous_input + self.dc_pole * self.previous_output;
+        if output.abs() < 1e-20 {
+            output = 0.0;
+        }
         self.previous_input = input;
         self.previous_output = output;
         output
@@ -227,5 +236,19 @@ mod tests {
 
             assert!(output.iter().all(|sample| sample.is_finite()));
         }
+    }
+
+    #[test]
+    fn dc_blocker_removes_an_offset_and_does_not_hit_denormals() {
+        let mut demod = Demodulator::new(DemodMode::Dsb, 48_000);
+        let samples = vec![Complex32::new(0.5, 0.0); 48_000];
+        let output = demod.process(&samples);
+        assert!(output[47_999].abs() < 0.01);
+
+        // Silence after a signal decays to exactly zero instead of lingering as denormals.
+        let silence = vec![Complex32::new(0.0, 0.0); 2_000_000];
+        let tail = demod.process(&silence);
+        assert!(tail.iter().all(|v| *v == 0.0 || v.is_normal()));
+        assert_eq!(*tail.last().unwrap(), 0.0);
     }
 }

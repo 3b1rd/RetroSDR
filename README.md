@@ -12,15 +12,19 @@ terminal emulator on a desktop.
 
 For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.md).
 
-> **Status: pre-release (`v0.1.0-pre3`).** It works end to end, but the feature set is small, the
-> DSP is basic and interfaces may change. See [Known limitations](#known-limitations).
+> **Status: pre-release (`v0.1.0-pre4`).** It works end to end, but interfaces may still change.
+> See [Known limitations](#known-limitations).
 
 ## Features
 
 - Compact, responsive layout for tiny screens, driven by single-key commands
 - Live spectrum and ASCII waterfall, with FFT sizes of 2048, 4096, 8192 or 16384 points
 - Selectable sample rate (250 kS/s to 2.4 MS/s) and PPM frequency correction
-- Demodulation modes: AM, NFM, WFM, CW, USB, LSB, DSB and RAW (I component)
+- Demodulation modes: AM, NFM, WFM, CW, USB, LSB, DSB and RAW (I component), with a channel
+  filter for each mode, sideband rejection for USB and LSB, AGC for the amplitude modes and
+  de-emphasis for WFM
+- A separate capture thread and DSP thread, so drawing the screen never makes the radio drop
+  samples or the audio stutter
 - Audio output through the default sound device
 - Manual or automatic tuner gain
 - Volume control and a simple squelch
@@ -127,8 +131,8 @@ automatic gain, 2048-point FFT, 30 FPS, 1.024 MS/s), so you can load it to recov
 work out. It cannot be renamed or deleted, it is not written to `presets.toml`, and the name
 `Default` cannot be used for your own presets.
 
-While a prompt (frequency, gain, ppm or preset name) is open, sampling is paused, so audio stops
-until the prompt closes.
+While a prompt (frequency, gain, ppm or preset name) is open, the spectrum is not updated, but
+audio and recording carry on in the background.
 
 The status area at the top wraps onto as many lines as the items need (up to five, fewer on short
 terminals), and the key hints at the bottom wrap onto up to three rows.
@@ -177,6 +181,8 @@ gain = 0                # manual gain in tenths of a dB (496 = 49.6 dB)
 volume = 0.15           # 0.0 to 1.0
 squelch = false         # squelch on or off
 squelch_level = -65.0   # squelch threshold in dBFS, -110 to 0
+agc = true              # automatic gain control for AM, DSB, USB, LSB and CW
+deemphasis_us = 50      # WFM de-emphasis in microseconds: 50, 75 or 0 (off)
 ```
 
 Invalid values are replaced with safe ones at startup. Changes are written to the file at most
@@ -240,13 +246,37 @@ The radio is not used during playback, so its controls (`F`, `G`, `B`, `C`, `V`,
 `S`) are disabled until you stop. Recording and playback cannot run at the same time. There is no
 seeking, pausing or looping yet.
 
+## Signal path
+
+The radio is read on its own thread, in blocks of 8192 samples. A second thread takes the blocks,
+writes the recording, computes the spectrum and turns the samples into audio. The terminal only
+draws the spectra it receives, so a slow terminal can no longer make the radio lose samples. If
+the DSP thread ever falls behind, whole blocks are dropped instead of stalling the radio.
+
+The audio chain works in these steps:
+
+1. A cascade of FIR low-pass filters decimates the IQ stream to a rate that fits the mode
+   (about 250 kS/s for WFM, 48 kS/s for NFM, AM, DSB and RAW, 24 kS/s for USB and LSB, 16 kS/s for
+   CW), so most of the work happens at a low rate.
+2. A channel filter with a width for the mode removes neighbouring channels. USB and LSB use a
+   filter that keeps one sideband and rejects the other.
+3. For AM, DSB, USB, LSB and CW, automatic gain control brings the signal to a fixed level, so
+   weak and strong stations are equally loud. FM modes skip this step.
+4. The demodulator runs at the low rate.
+5. An audio low-pass filter and a cubic interpolating resampler convert the result to the rate of
+   the sound device. The resampling ratio is adjusted slightly to keep the audio queue steady
+   when the clocks of the radio and the sound card differ.
+6. For WFM, a de-emphasis filter (50 microseconds, or 75 for the Americas) undoes the boost of
+   the high frequencies that broadcasters apply.
+
 ## Project layout
 
 | Module | Purpose |
 | --- | --- |
 | `core` | The `SampleSource` trait and the settings and preset files |
 | `hardware` | `RtlSdrSource` (librtlsdr over FFI) and `IqFileSource` (raw IQ files) |
-| `dsp` | `SpectrumAnalyzer` (windowed FFT in dBFS) and `Demodulator` |
+| `dsp` | `SpectrumAnalyzer` (windowed FFT in dBFS), `Demodulator`, FIR decimation, `Resampler` and `AudioChain` |
+| `engine` | The capture thread and the DSP thread behind one `Engine` handle |
 | `audio` | Audio output built on `cpal` |
 | `recording` | `IqRecorder` |
 | `scanner` | A hardware-independent scan state machine |
@@ -274,9 +304,8 @@ available to library users but is not wired into the UI yet.
   `librtlsdr.so.2`.
 - Only the first RTL-SDR device is used. The sample rate is chosen from a fixed list, and the
   higher rates need noticeably more CPU, which matters on small ARM boards.
-- The DSP is deliberately simple: there is no channel filtering, the audio low-pass is a
-  single-pole filter, resampling takes the nearest sample, WFM is mono and SSB does not reject the
-  opposite sideband. Expect modest audio quality.
+- WFM is mono, with no stereo decoding, and the channel filters have fixed widths for each mode.
+  The AGC and the de-emphasis can only be changed in `settings.toml`, not from the keyboard.
 - Scan step (100 kHz) and detection threshold (-45 dB) are fixed. The scanner does not stop on a
   signal, so scan audio is a series of short snippets.
 - Settings, presets and recordings are stored in the current working directory.
@@ -291,7 +320,8 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The tests cover the FFT, the demodulators and the scanner and do not need hardware.
+The tests cover the FFT, the filters, the resampler, the audio chain, the DSP thread and the
+scanner and do not need hardware.
 
 ## License
 

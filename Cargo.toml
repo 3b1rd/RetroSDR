@@ -1,6 +1,6 @@
 [package]
 name = "retrosdr"
-version = "0.1.0-pre3"
+version = "0.1.0-pre4"
 edition = "2024"
 rust-version = "1.88"
 description = "Modular terminal SDR receiver for RTL-SDR dongles"
