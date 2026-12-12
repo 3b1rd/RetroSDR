@@ -7,6 +7,31 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-pre5] - 2026-12-12
+
+### Added
+
+- Device selection at start-up. With several SDR devices attached, the program lists them and
+  asks for a number before the interface opens. An empty answer takes the device used last time
+  (remembered by serial number in the new `device` setting), or the first one; `q` quits
+- `--list` prints the attached devices, `--device N` picks one without asking and `--help` shows
+  the options. Without a terminal to ask on, the remembered or the first device is used
+- A `Radio` trait (`core::Radio`) for everything the engine needs from a live receiver, and
+  `hardware::list_devices` and `DeviceInfo` for finding them. Supporting another receiver now
+  means implementing `Radio` and teaching `list_devices` about it
+
+### Changed
+
+- `Engine::start` takes a `Box<dyn Radio>` instead of an `RtlSdrSource`. `RtlSdrSource`
+  implements `Radio`, and its own methods are unchanged
+- The clearer error `No supported SDR device found` replaces `Sample source is not available`
+  when nothing is attached
+
+### Fixed
+
+- With several RTL-SDR dongles attached, the first one was always used and the others could not
+  be selected
+
 ## [0.1.0-pre4] - 2026-12-08
 
 ### Added
@@ -143,7 +168,8 @@ First public pre-release.
 - Raw IQ recording, and an `IqFileSource` for reading recordings from library code
 - `audio_test` example for checking audio output
 
-[Unreleased]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre4...HEAD
+[Unreleased]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre5...HEAD
+[0.1.0-pre5]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre4...v0.1.0-pre5
 [0.1.0-pre4]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre3...v0.1.0-pre4
 [0.1.0-pre3]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre2...v0.1.0-pre3
 [0.1.0-pre2]: https://github.com/3b1rd/RetroSDR/compare/v0.1.0-pre1...v0.1.0-pre2

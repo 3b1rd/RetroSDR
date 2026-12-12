@@ -123,6 +123,9 @@ pub struct AppSettings {
     /// WFM de-emphasis time constant in microseconds: 50 (Europe and most of the world) or 75
     /// (the Americas). Zero switches it off.
     pub deemphasis_us: u32,
+    /// Key of the device used last, such as `rtlsdr:00000001`. It becomes the default answer
+    /// when several devices are attached. Empty if the device has no serial number.
+    pub device: String,
 }
 
 impl Default for AppSettings {
@@ -141,6 +144,7 @@ impl Default for AppSettings {
             squelch_level: -65.0,
             agc: true,
             deemphasis_us: 50,
+            device: String::new(),
         }
     }
 }

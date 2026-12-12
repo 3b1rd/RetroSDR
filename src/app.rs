@@ -11,13 +11,14 @@
 //! do not depend on the screen.
 
 use crate::audio::AudioOutput;
+use crate::cli;
 use crate::core::SampleError;
 use crate::core::config::{
     AppSettings, Preset, is_reserved_name, load_presets, load_settings, save_presets, save_settings,
 };
 use crate::dsp::{ChainOptions, DemodMode, channel_level};
 use crate::engine::{Engine, EngineConfig, EngineEvent};
-use crate::hardware::{IqFileSource, RtlSdrSource};
+use crate::hardware::{IqFileSource, list_devices};
 use crate::scanner::{ScanConfig, Scanner};
 use anyhow::{Result, anyhow};
 use crossterm::{
@@ -36,7 +37,7 @@ use ratatui::{
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Stdout},
+    io::{self, IsTerminal, Stdout},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -75,10 +76,31 @@ type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 /// Runs the application until the user quits.
 ///
-/// Loads the saved settings, opens the first RTL-SDR device and the default audio output, starts
-/// the signal engine and switches the terminal to the alternate screen before running the UI loop. The terminal is
-/// restored when the loop ends, whether it succeeded or failed.
+/// Reads the command-line options and loads the saved settings. Then it finds the attached
+/// devices, asks which one to use if there are several, and opens it together with the default
+/// audio output. It starts the signal engine and switches the terminal to the alternate screen
+/// before running the UI loop. The terminal is restored when the loop ends, whether it succeeded
+/// or failed.
 pub fn run() -> Result<()> {
+    let args = cli::parse_args(std::env::args().skip(1))?;
+
+    if args.help {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    }
+
+    let devices = list_devices();
+
+    if args.list {
+        if devices.is_empty() {
+            println!("No supported SDR device found.");
+        } else {
+            cli::print_devices(&mut io::stdout(), &devices)?;
+        }
+
+        return Ok(());
+    }
+
     let mut settings = load_settings()?;
 
     // Sanitise the loaded values so a hand-edited settings file cannot put the application into
@@ -104,7 +126,31 @@ pub fn run() -> Result<()> {
     settings.squelch_level = settings.squelch_level.clamp(SQUELCH_MIN_DB, SQUELCH_MAX_DB);
     settings.deemphasis_us = settings.deemphasis_us.min(150);
 
-    let mut source = RtlSdrSource::open(0, settings.frequency, settings.sample_rate)?;
+    // The choice is made here, before the full-screen interface starts, so that the menu can
+    // use plain line input.
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let Some(choice) = cli::choose_device(
+        &devices,
+        args.device,
+        &settings.device,
+        interactive,
+        &mut io::stdin().lock(),
+        &mut io::stdout(),
+    )?
+    else {
+        return Ok(());
+    };
+
+    let device = &devices[choice];
+
+    // Remember the choice as the default answer for the next start.
+    let key = device.key().unwrap_or_default();
+    if key != settings.device {
+        settings.device = key;
+        save_settings(&settings)?;
+    }
+
+    let mut source = device.open(settings.frequency, settings.sample_rate)?;
 
     // Apply the saved frequency correction. librtlsdr retunes the device as part of this call.
     if settings.ppm != 0 {

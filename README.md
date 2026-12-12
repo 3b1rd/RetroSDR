@@ -12,7 +12,7 @@ terminal emulator on a desktop.
 
 For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.md).
 
-> **Status: pre-release (`v0.1.0-pre4`).** It works end to end, but interfaces may still change.
+> **Status: pre-release (`v0.1.0-pre5`).** It works end to end, but interfaces may still change.
 > See [Known limitations](#known-limitations).
 
 ## Features
@@ -36,6 +36,8 @@ For setup instructions for the ClockworkPi PicoCalc, see [PICOCALC.md](PICOCALC.
 - Raw IQ recording to disk, and playback of recordings through the same demodulator and audio
   path
 - Settings are restored on the next start
+- With several SDR devices attached, the program asks which one to use at start-up and
+  remembers the choice
 
 ## Requirements
 
@@ -72,6 +74,31 @@ cargo run --release
 
 `settings.toml`, `presets.toml` and recordings are created in the **current working directory**,
 so start the program from a directory you are happy to have them in.
+
+### Choosing a device
+
+With one device attached, the program starts straight away. With several, it lists them and asks
+for a number before the interface opens:
+
+```text
+Several SDR devices found:
+  1) RTL-SDR: Generic RTL2832U OEM (serial 00000001)
+  2) RTL-SDR: Generic RTL2832U OEM (serial 00000002)
+Select a device [1] (q to quit):
+```
+
+Enter a number, or press Enter to take the default: the device used last time, or the first one.
+`q` quits. The choice is remembered in `settings.toml` by serial number, so give two identical
+dongles different serial numbers (`rtl_eeprom -s`) if you want them told apart.
+
+| Option | Effect |
+| --- | --- |
+| `-l`, `--list` | Print the attached devices and exit |
+| `-d N`, `--device N` | Use device number `N` from the list, without asking |
+| `-h`, `--help` | Show the options |
+
+When there is no terminal to ask on (a script or a service), the program does not wait for an
+answer: it uses the remembered device, or the first one.
 
 ### 32-bit ARM
 
@@ -273,13 +300,14 @@ The audio chain works in these steps:
 
 | Module | Purpose |
 | --- | --- |
-| `core` | The `SampleSource` trait and the settings and preset files |
-| `hardware` | `RtlSdrSource` (librtlsdr over FFI) and `IqFileSource` (raw IQ files) |
+| `core` | The `SampleSource` and `Radio` traits and the settings and preset files |
+| `hardware` | Device discovery (`list_devices`), `RtlSdrSource` (librtlsdr over FFI) and `IqFileSource` (raw IQ files) |
 | `dsp` | `SpectrumAnalyzer` (windowed FFT in dBFS), `Demodulator`, FIR decimation, `Resampler` and `AudioChain` |
 | `engine` | The capture thread and the DSP thread behind one `Engine` handle |
 | `audio` | Audio output built on `cpal` |
 | `recording` | `IqRecorder` |
 | `scanner` | A hardware-independent scan state machine |
+| `cli` | Command-line options and the start-up choice of a device |
 | `app` | The terminal UI and the main loop |
 
 RetroSDR is both a library and a binary. Reading a recorded IQ file through `IqFileSource` is
@@ -287,8 +315,8 @@ available to library users but is not wired into the UI yet.
 
 ## Troubleshooting
 
-- **`RetroSDR error: Sample source is not available`**: no RTL-SDR was found at device index 0.
-  Check that it is plugged in. If it is, you may be missing permission to use the USB device
+- **`RetroSDR error: No supported SDR device found`** (or `Sample source is not available`): no
+  RTL-SDR was found. `retrosdr --list` shows what the program sees. Check that it is plugged in. If it is, you may be missing permission to use the USB device
   (install the udev rules shipped with the rtl-sdr package and replug the dongle), or the kernel
   DVB-T driver may have claimed it (blacklist `dvb_usb_rtl28xxu`).
 - **`No default audio output device`**: no usable sound output was found.
@@ -302,8 +330,10 @@ available to library users but is not wired into the UI yet.
 
 - Linux only. The `#[link]` attribute in `src/hardware/rtl_sdr.rs` hard-codes the file name
   `librtlsdr.so.2`.
-- Only the first RTL-SDR device is used. The sample rate is chosen from a fixed list, and the
-  higher rates need noticeably more CPU, which matters on small ARM boards.
+- Only RTL-SDR dongles are supported so far, and the device cannot be changed without
+  restarting the program. Support for HackRF, SDRplay (Mirics), LimeSDR and Airspy is planned,
+  and more receivers after that. The sample rate is chosen from a fixed list, and the higher rates need
+  noticeably more CPU, which matters on small ARM boards.
 - WFM is mono, with no stereo decoding, and the channel filters have fixed widths for each mode.
   The AGC and the de-emphasis can only be changed in `settings.toml`, not from the keyboard.
 - Scan step (100 kHz) and detection threshold (-45 dB) are fixed. The scanner does not stop on a

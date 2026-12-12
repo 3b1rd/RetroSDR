@@ -14,9 +14,9 @@
 //! the DSP thread restarts its chain and the interface ignores frames from before the change.
 
 use crate::audio::{AudioSink, QUEUE_CAPACITY};
-use crate::core::{SampleError, SampleSource};
+use crate::core::{Radio, SampleError, SampleSource};
 use crate::dsp::{AudioChain, ChainOptions, DemodMode, SpectrumAnalyzer, channel_level};
-use crate::hardware::{IqFileSource, RtlSdrSource};
+use crate::hardware::IqFileSource;
 use crate::recording::IqRecorder;
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, unbounded};
@@ -130,7 +130,7 @@ struct Playback {
 
 /// Reads samples and passes them on. Runs on the capture thread.
 struct Capture {
-    radio: RtlSdrSource,
+    radio: Box<dyn Radio>,
     commands: Receiver<CaptureCommand>,
     blocks: Sender<Block>,
     recycled: Receiver<Vec<Complex32>>,
@@ -529,7 +529,7 @@ impl Dsp {
 
 /// The running engine: the radio, the capture thread and the DSP thread.
 ///
-/// The radio methods mirror those of [`RtlSdrSource`]. They run on the capture thread, so they
+/// The radio methods mirror those of [`Radio`]. They run on the capture thread, so they
 /// wait for the reply, which takes at most one block time plus the time the radio needs. The
 /// current frequency, sample rate and ppm are cached here, so reading them is free.
 pub struct Engine {
@@ -553,7 +553,7 @@ fn stopped() -> SampleError {
 
 impl Engine {
     /// Moves `radio` to a new capture thread, starts the DSP thread and returns the handle.
-    pub fn start(radio: RtlSdrSource, sink: AudioSink, config: EngineConfig) -> Result<Self> {
+    pub fn start(radio: Box<dyn Radio>, sink: AudioSink, config: EngineConfig) -> Result<Self> {
         let center_frequency = radio.center_frequency();
         let sample_rate = radio.sample_rate();
         let ppm = radio.freq_correction();

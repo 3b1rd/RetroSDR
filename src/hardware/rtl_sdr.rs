@@ -3,9 +3,10 @@
 //! The library is linked by its exact file name, `librtlsdr.so.2`, so building and running
 //! currently requires Linux with librtlsdr 2.x installed.
 
-use crate::core::{SampleError, SampleSource};
+use super::device::{DeviceInfo, DeviceKind};
+use crate::core::{Radio, SampleError, SampleSource};
 use num_complex::Complex32;
-use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_int};
 use std::ptr;
 
 /// Opaque handle for `rtlsdr_dev_t`. It is only ever used behind a raw pointer.
@@ -19,6 +20,13 @@ struct RtlSdrDev {
 #[link(name = "librtlsdr.so.2", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn rtlsdr_get_device_count() -> u32;
+    fn rtlsdr_get_device_name(index: u32) -> *const c_char;
+    fn rtlsdr_get_device_usb_strings(
+        index: u32,
+        manufact: *mut c_char,
+        product: *mut c_char,
+        serial: *mut c_char,
+    ) -> c_int;
     fn rtlsdr_open(dev: *mut *mut RtlSdrDev, index: u32) -> c_int;
     fn rtlsdr_close(dev: *mut RtlSdrDev) -> c_int;
     fn rtlsdr_set_center_freq(dev: *mut RtlSdrDev, freq: u32) -> c_int;
@@ -59,6 +67,66 @@ impl RtlSdrSource {
     pub fn device_count() -> u32 {
         // SAFETY: the function has no preconditions.
         unsafe { rtlsdr_get_device_count() }
+    }
+
+    /// Lists the attached RTL-SDR devices with their names and serial numbers.
+    ///
+    /// The serial number is read over USB and can be missing, for example when another program
+    /// is using the device at that moment.
+    pub fn list() -> Vec<DeviceInfo> {
+        (0..Self::device_count())
+            .map(|index| {
+                // SAFETY: the function accepts any index. It returns null or a pointer to a
+                // NUL-terminated string that stays valid for the life of the library.
+                let name_ptr = unsafe { rtlsdr_get_device_name(index) };
+                let mut name = String::new();
+
+                if !name_ptr.is_null() {
+                    // SAFETY: `name_ptr` is non-null and NUL-terminated, see above.
+                    let text = unsafe { CStr::from_ptr(name_ptr) };
+                    name = text.to_string_lossy().trim().to_string();
+                }
+
+                if name.is_empty() {
+                    name = "RTL-SDR".to_string();
+                }
+
+                // The documented size of each buffer is 256 bytes. They start zeroed, so they
+                // are always NUL-terminated.
+                let mut manufacturer = [0 as c_char; 256];
+                let mut product = [0 as c_char; 256];
+                let mut serial = [0 as c_char; 256];
+
+                // SAFETY: each pointer refers to a writable buffer of 256 bytes.
+                let result = unsafe {
+                    rtlsdr_get_device_usb_strings(
+                        index,
+                        manufacturer.as_mut_ptr(),
+                        product.as_mut_ptr(),
+                        serial.as_mut_ptr(),
+                    )
+                };
+
+                let serial = if result == 0 {
+                    // SAFETY: the buffer is zero-initialised and the call wrote at most 256
+                    // bytes, so a NUL terminator is present.
+                    let text = unsafe { CStr::from_ptr(serial.as_ptr()) }
+                        .to_string_lossy()
+                        .trim()
+                        .to_string();
+                    (!text.is_empty()).then_some(text)
+                } else {
+                    None
+                };
+
+                DeviceInfo {
+                    kind: DeviceKind::RtlSdr,
+                    index,
+                    name,
+                    serial,
+                }
+            })
+            .collect()
     }
 
     /// Opens the device at `index`, tunes it to `center_frequency` hertz and sets the sample rate
@@ -354,6 +422,46 @@ impl SampleSource for RtlSdrSource {
         }
 
         Ok(samples)
+    }
+}
+
+// Each method forwards to the inherent method of the same name. Inherent methods take
+// precedence in a path like `RtlSdrSource::method`, so this does not recurse.
+impl Radio for RtlSdrSource {
+    fn center_frequency(&self) -> u32 {
+        RtlSdrSource::center_frequency(self)
+    }
+
+    fn freq_correction(&self) -> i32 {
+        RtlSdrSource::freq_correction(self)
+    }
+
+    fn flush_buffer(&mut self) {
+        RtlSdrSource::flush_buffer(self)
+    }
+
+    fn set_center_frequency(&mut self, frequency: u32) -> Result<(), SampleError> {
+        RtlSdrSource::set_center_frequency(self, frequency)
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), SampleError> {
+        RtlSdrSource::set_sample_rate(self, sample_rate)
+    }
+
+    fn set_freq_correction(&mut self, ppm: i32) -> Result<(), SampleError> {
+        RtlSdrSource::set_freq_correction(self, ppm)
+    }
+
+    fn supported_gains(&self) -> Result<Vec<i32>, SampleError> {
+        RtlSdrSource::supported_gains(self)
+    }
+
+    fn set_manual_gain(&mut self, gain: i32) -> Result<(), SampleError> {
+        RtlSdrSource::set_manual_gain(self, gain)
+    }
+
+    fn set_auto_gain(&mut self) -> Result<(), SampleError> {
+        RtlSdrSource::set_auto_gain(self)
     }
 }
 
